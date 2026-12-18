@@ -46,8 +46,10 @@ class Answer(NamedTuple):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Hand every 3xx back to fetch(), which counts the hops and reports the final URL."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[override]
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class _Deadline:
@@ -176,6 +178,16 @@ def _with_retry(method: str, url: str, headers: Dict[str, str], read_body: bool)
         raise _unreachable(_cause(error)) from None
 
 
+def is_web_url(url: str) -> bool:
+    """True when url parses cleanly as an http or https address with a host."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme in WEB_SCHEMES and bool(parts.hostname)
+
+
 def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
           follow: bool = True, read_body: bool = False) -> Answer:
     """Send one GET or HEAD and return the answer, following up to MAX_HOPS redirects.
@@ -186,7 +198,7 @@ def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
     """
     if method not in READ_ONLY:
         raise ValueError("surface-audit only sends GET and HEAD, not %s" % method)
-    if urlsplit(url).scheme not in WEB_SCHEMES:
+    if not is_web_url(url):
         raise ValueError("surface-audit only requests http and https addresses, not %s" % url)
     hops = 0
     while True:
@@ -196,9 +208,12 @@ def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
             return answer._replace(hops=hops)
         if hops == MAX_HOPS:
             raise Unreachable("more than %d redirects, last at %s" % (MAX_HOPS, url))
-        target = urljoin(url, location)
-        if urlsplit(target).scheme not in WEB_SCHEMES:
-            # A server under audit chooses this address. A file: or ftp: one is refused, never requested.
+        try:
+            target = urljoin(url, location)
+        except ValueError:
+            raise Unreachable("redirected to malformed address, %s" % location) from None
+        if not is_web_url(target):
+            # A server under audit chooses this address. A file:, ftp: or hostless one is refused, never requested.
             raise Unreachable("redirected off the web, to %s" % target)
         url = target
         hops += 1

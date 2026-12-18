@@ -7,7 +7,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 from .config import Surface
-from .net import MAX_HOPS, REDIRECTS, WEB_SCHEMES, Answer, Malformed, Unreachable, fetch
+from .net import MAX_HOPS, REDIRECTS, WEB_SCHEMES, Answer, Malformed, Unreachable, fetch, is_web_url
 from .rules import ERROR, FAIL, PASS, SKIP, WARN, Row
 
 HSTS_MIN = 15552000      # 180 days: the shortest max-age worth having
@@ -177,11 +177,17 @@ def _https_hop(url: str) -> Answer:
         location = answer.headers.get("Location")
         if answer.status not in REDIRECTS or not location:
             return answer._replace(hops=hops)
-        target = urljoin(url, location)
-        scheme = urlsplit(target).scheme
-        if scheme not in WEB_SCHEMES:
-            raise Unreachable("redirect to unsupported scheme %r" % (scheme or "(none)",))
-        if scheme == "https" or hops == MAX_HOPS:
+        try:
+            target = urljoin(url, location)
+            parts = urlsplit(target)
+            _ = parts.port
+        except ValueError:
+            raise Unreachable("redirect to malformed address %r" % location) from None
+        if parts.scheme not in WEB_SCHEMES:
+            raise Unreachable("redirect to unsupported scheme %r" % (parts.scheme or "(none)",))
+        if not parts.hostname:
+            raise Unreachable("redirect to incomplete address %r" % target)
+        if parts.scheme == "https" or hops == MAX_HOPS:
             return answer._replace(hops=hops)
         url, hops = target, hops + 1
 
@@ -197,8 +203,13 @@ def redirect_row(surface: Surface, url: str) -> Row:
     request = _request(answer.method, url, answer)
     location = answer.headers.get("Location")
     line = "%d %s" % (answer.status, _shown("Location", location))
-    if location and urlsplit(urljoin(answer.url, location)).scheme == "https":
-        return Row(surface.name, "H7", PASS, request, line, "plain http is redirected to https")
+    if location and answer.status in REDIRECTS:
+        try:
+            target = urljoin(answer.url, location)
+        except ValueError:
+            target = ""
+        if is_web_url(target) and urlsplit(target).scheme == "https":
+            return Row(surface.name, "H7", PASS, request, line, "plain http is redirected to https")
     if answer.status in REDIRECTS:
         return Row(surface.name, "H7", FAIL, request, line, "still on plain http after %d redirects" % MAX_HOPS)
     return Row(surface.name, "H7", FAIL, request, line, "plain http is served without a redirect to https")

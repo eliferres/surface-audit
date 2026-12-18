@@ -205,6 +205,13 @@ class TestH7Redirect(unittest.TestCase):
         self.assertEqual(row.result, "error")
         self.assertIn("unsupported scheme", row.answer)
 
+    def test_a_redirect_to_a_hostless_or_malformed_url_is_an_error(self) -> None:
+        for target in ("https:foo", "https://", "https:///x", "http://:80/", "http://[invalid"):
+            with self.subTest(target=target):
+                row, _ = self.row({"/": (302, {"Location": target}, b"")})
+                self.assertEqual(row.result, "error")
+                self.assertIn("unreachable", row.answer)
+
     def test_a_server_refusing_head_is_asked_with_get(self) -> None:
         row, server = self.row({"/": (405, {}, b"")})
         self.assertEqual(server.verbs(), ["HEAD", "GET"])   # GET also answers 405 here
