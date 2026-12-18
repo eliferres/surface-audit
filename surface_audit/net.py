@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from email.message import Message
 from typing import Dict, NamedTuple, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from . import __version__
 
@@ -21,6 +21,7 @@ TIMEOUT = 15.0                    # seconds for a whole request: connect, header
 MAX_HOPS = 5                      # redirects followed before giving up
 MAX_BODY = 10 * 1024 * 1024       # bytes read from a body; an OpenAPI description of a large schema fits
 READ_ONLY = ("GET", "HEAD")
+WEB_SCHEMES = ("http", "https")    # the opener also knows file: and ftp:, so fetch() checks every address
 REDIRECTS = (301, 302, 303, 307, 308)
 USER_AGENT = "surface-audit/%s (+https://github.com/eliferres/surface-audit)" % __version__
 
@@ -45,8 +46,10 @@ class Answer(NamedTuple):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Hand every 3xx back to fetch(), which counts the hops and reports the final URL."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[override]
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class _Deadline:
@@ -175,22 +178,60 @@ def _with_retry(method: str, url: str, headers: Dict[str, str], read_body: bool)
         raise _unreachable(_cause(error)) from None
 
 
+def is_web_url(url: str) -> bool:
+    """True when url parses cleanly as an http or https address with a host."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme in WEB_SCHEMES and bool(parts.hostname)
+
+
+def resolve_redirect(base: str, location: str) -> str:
+    """Resolve a Location header against base, rejecting malformed, non-web, or hostless targets."""
+    location = location.strip()
+    try:
+        raw = urlsplit(location)
+        _ = raw.port
+    except ValueError:
+        raise Unreachable("redirect to malformed address %r" % location) from None
+    if raw.scheme:
+        if raw.scheme not in WEB_SCHEMES:
+            raise Unreachable("redirected off the web: unsupported scheme %r" % raw.scheme)
+        if not raw.hostname:
+            raise Unreachable("redirect to incomplete address %r" % location)
+    elif location.startswith("//") and not raw.hostname:
+        raise Unreachable("redirect to incomplete address %r" % location)
+    try:
+        target = urljoin(base, location)
+    except ValueError:
+        raise Unreachable("redirect to malformed address %r" % location) from None
+    if not is_web_url(target):
+        raise Unreachable("redirected off the web, to %s" % target)
+    return target
+
+
 def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
           follow: bool = True, read_body: bool = False) -> Answer:
     """Send one GET or HEAD and return the answer, following up to MAX_HOPS redirects.
 
     With follow=False a 3xx is returned as the answer. Raises Unreachable when
-    no answer arrives or the redirects do not end within MAX_HOPS.
+    no answer arrives, the redirects do not end within MAX_HOPS, or a redirect
+    names an address that is not http or https.
     """
     if method not in READ_ONLY:
         raise ValueError("surface-audit only sends GET and HEAD, not %s" % method)
+    if not is_web_url(url):
+        raise ValueError("surface-audit only requests http and https addresses, not %s" % url)
     hops = 0
     while True:
         answer = _with_retry(method, url, headers or {}, read_body)
-        location = answer.headers.get("Location")
+        location = (answer.headers.get("Location") or "").strip()
         if not follow or answer.status not in REDIRECTS or not location:
             return answer._replace(hops=hops)
         if hops == MAX_HOPS:
             raise Unreachable("more than %d redirects, last at %s" % (MAX_HOPS, url))
-        url = urljoin(url, location)
+        # A server under audit chooses this address. Non-web, hostless or malformed targets are never requested.
+        url = resolve_redirect(url, location)
         hops += 1

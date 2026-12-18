@@ -82,7 +82,7 @@ def database_rows(surface: Surface) -> List[Row]:
     url = rest_root(surface)
     request = "GET %s (public key, no session)" % url
     try:
-        answer = fetch("GET", url, key_headers(surface.anon_key or ""), read_body=True)
+        answer = fetch("GET", url, key_headers(surface.anon_key or ""), follow=False, read_body=True)
     except Unreachable as error:
         return [Row(surface.name, "T1", ERROR, request, "unreachable (%s)" % error, NO_ANSWER)]
     listed = tables_from_openapi(answer)

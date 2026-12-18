@@ -187,6 +187,36 @@ class TestH7Redirect(unittest.TestCase):
         self.assertEqual(row.result, "fail")
         self.assertIn("still on plain http after 5 redirects", row.detail)
 
+    def test_a_redirect_to_a_non_web_scheme_is_reported_as_an_error(self) -> None:
+        row, _ = self.row({"/": (302, {"Location": "file:///etc/passwd"}, b"")})
+        self.assertEqual(row.result, "error")
+        self.assertIn("unsupported scheme", row.answer)
+
+    def test_a_non_web_redirect_at_max_hops_is_still_an_error(self) -> None:
+        routes = {
+            "/": (302, {"Location": "/h1"}, b""),
+            "/h1": (302, {"Location": "/h2"}, b""),
+            "/h2": (302, {"Location": "/h3"}, b""),
+            "/h3": (302, {"Location": "/h4"}, b""),
+            "/h4": (302, {"Location": "/h5"}, b""),
+            "/h5": (302, {"Location": "file:///etc/passwd"}, b""),
+        }
+        row, _ = self.row(routes)
+        self.assertEqual(row.result, "error")
+        self.assertIn("unsupported scheme", row.answer)
+
+    def test_a_redirect_to_a_hostless_or_malformed_url_is_an_error(self) -> None:
+        for target in ("http:foo", "https:foo", "https://", "https:///x", "http://:80/", "http://[invalid", "///x"):
+            with self.subTest(target=target):
+                row, _ = self.row({"/": (302, {"Location": target}, b"")})
+                self.assertEqual(row.result, "error")
+                self.assertIn("unreachable", row.answer)
+
+    def test_a_redirect_without_location_fails_accurately(self) -> None:
+        row, _ = self.row({"/": (302, {}, b"")})
+        self.assertEqual(row.result, "fail")
+        self.assertIn("no Location header", row.detail)
+
     def test_a_server_refusing_head_is_asked_with_get(self) -> None:
         row, server = self.row({"/": (405, {}, b"")})
         self.assertEqual(server.verbs(), ["HEAD", "GET"])   # GET also answers 405 here
