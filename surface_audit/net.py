@@ -188,6 +188,30 @@ def is_web_url(url: str) -> bool:
     return parts.scheme in WEB_SCHEMES and bool(parts.hostname)
 
 
+def resolve_redirect(base: str, location: str) -> str:
+    """Resolve a Location header against base, rejecting malformed, non-web, or hostless targets."""
+    location = location.strip()
+    try:
+        raw = urlsplit(location)
+        _ = raw.port
+    except ValueError:
+        raise Unreachable("redirect to malformed address %r" % location) from None
+    if raw.scheme:
+        if raw.scheme not in WEB_SCHEMES:
+            raise Unreachable("redirected off the web: unsupported scheme %r" % raw.scheme)
+        if not raw.hostname:
+            raise Unreachable("redirect to incomplete address %r" % location)
+    elif location.startswith("//") and not raw.hostname:
+        raise Unreachable("redirect to incomplete address %r" % location)
+    try:
+        target = urljoin(base, location)
+    except ValueError:
+        raise Unreachable("redirect to malformed address %r" % location) from None
+    if not is_web_url(target):
+        raise Unreachable("redirected off the web, to %s" % target)
+    return target
+
+
 def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
           follow: bool = True, read_body: bool = False) -> Answer:
     """Send one GET or HEAD and return the answer, following up to MAX_HOPS redirects.
@@ -203,17 +227,11 @@ def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
     hops = 0
     while True:
         answer = _with_retry(method, url, headers or {}, read_body)
-        location = answer.headers.get("Location")
+        location = (answer.headers.get("Location") or "").strip()
         if not follow or answer.status not in REDIRECTS or not location:
             return answer._replace(hops=hops)
         if hops == MAX_HOPS:
             raise Unreachable("more than %d redirects, last at %s" % (MAX_HOPS, url))
-        try:
-            target = urljoin(url, location)
-        except ValueError:
-            raise Unreachable("redirected to malformed address, %s" % location) from None
-        if not is_web_url(target):
-            # A server under audit chooses this address. A file:, ftp: or hostless one is refused, never requested.
-            raise Unreachable("redirected off the web, to %s" % target)
-        url = target
+        # A server under audit chooses this address. Non-web, hostless or malformed targets are never requested.
+        url = resolve_redirect(url, location)
         hops += 1

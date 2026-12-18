@@ -65,11 +65,17 @@ class TestRedirects(unittest.TestCase):
                 fetch("GET", url)
 
     def test_a_redirect_to_a_hostless_or_malformed_url_is_unreachable(self) -> None:
-        for target in ("https:foo", "https://", "https:///x", "http://:80/", "http://[invalid"):
+        for target in ("http:foo", "https:foo", "https://", "https:///x", "http://:80/", "http://[invalid", "///x"):
             with self.subTest(target=target), FakeServer({"/": (302, {"Location": target}, b"")}) as server:
                 with self.assertRaises(Unreachable):
                     fetch("GET", server.url("/"), read_body=True)
                 self.assertEqual(server.verbs(), ["GET"])
+
+    def test_hostless_same_scheme_redirect_from_https_origin_is_unreachable(self) -> None:
+        for target in ("https:foo", "https://", "https:///x"):
+            with self.subTest(target=target):
+                with self.assertRaises(Unreachable):
+                    net.resolve_redirect("https://a.example.com/", target)
 
     def test_follow_false_returns_the_redirect_itself(self) -> None:
         with FakeServer({"/": (302, {"Location": "/login"}, b"")}) as server:
