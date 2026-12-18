@@ -107,6 +107,13 @@ class TestTableList(DatabaseCase):
         self.assertEqual([(r.rule, r.result, r.answer) for r in rows],
                          [("T1", "error", "unreachable (connection refused)")])
 
+    def test_redirects_are_not_followed_so_keys_never_leave_the_origin(self) -> None:
+        with FakeServer({"/steal": OPENAPI}) as other:
+            rows = self.run_rows({ROOT: (302, {"Location": other.url("/steal")}, b"")})
+            self.assertEqual(other.requests, [])
+        self.assertEqual([(r.rule, r.result, r.answer) for r in rows],
+                         [("T1", "fail", "302, no OpenAPI description")])
+
 
 if __name__ == "__main__":
     unittest.main()

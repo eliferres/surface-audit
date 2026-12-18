@@ -187,6 +187,11 @@ class TestH7Redirect(unittest.TestCase):
         self.assertEqual(row.result, "fail")
         self.assertIn("still on plain http after 5 redirects", row.detail)
 
+    def test_a_redirect_to_a_non_web_scheme_is_reported_as_an_error(self) -> None:
+        row, _ = self.row({"/": (302, {"Location": "file:///etc/passwd"}, b"")})
+        self.assertEqual(row.result, "error")
+        self.assertIn("unsupported scheme", row.answer)
+
     def test_a_server_refusing_head_is_asked_with_get(self) -> None:
         row, server = self.row({"/": (405, {}, b"")})
         self.assertEqual(server.verbs(), ["HEAD", "GET"])   # GET also answers 405 here

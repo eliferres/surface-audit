@@ -7,7 +7,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 from .config import Surface
-from .net import MAX_HOPS, REDIRECTS, Answer, Malformed, Unreachable, fetch
+from .net import MAX_HOPS, REDIRECTS, WEB_SCHEMES, Answer, Malformed, Unreachable, fetch
 from .rules import ERROR, FAIL, PASS, SKIP, WARN, Row
 
 HSTS_MIN = 15552000      # 180 days: the shortest max-age worth having
@@ -178,8 +178,11 @@ def _https_hop(url: str) -> Answer:
         if answer.status not in REDIRECTS or not location:
             return answer._replace(hops=hops)
         target = urljoin(url, location)
-        if urlsplit(target).scheme == "https" or hops == MAX_HOPS:
+        scheme = urlsplit(target).scheme
+        if scheme == "https" or hops == MAX_HOPS:
             return answer._replace(hops=hops)
+        if scheme not in WEB_SCHEMES:
+            raise Unreachable("redirect to unsupported scheme %r" % (scheme or "(none)",))
         url, hops = target, hops + 1
 
 
