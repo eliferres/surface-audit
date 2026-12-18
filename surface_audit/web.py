@@ -179,10 +179,10 @@ def _https_hop(url: str) -> Answer:
             return answer._replace(hops=hops)
         target = urljoin(url, location)
         scheme = urlsplit(target).scheme
-        if scheme == "https" or hops == MAX_HOPS:
-            return answer._replace(hops=hops)
         if scheme not in WEB_SCHEMES:
             raise Unreachable("redirect to unsupported scheme %r" % (scheme or "(none)",))
+        if scheme == "https" or hops == MAX_HOPS:
+            return answer._replace(hops=hops)
         url, hops = target, hops + 1
 
 

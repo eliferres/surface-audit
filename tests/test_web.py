@@ -192,6 +192,19 @@ class TestH7Redirect(unittest.TestCase):
         self.assertEqual(row.result, "error")
         self.assertIn("unsupported scheme", row.answer)
 
+    def test_a_non_web_redirect_at_max_hops_is_still_an_error(self) -> None:
+        routes = {
+            "/": (302, {"Location": "/h1"}, b""),
+            "/h1": (302, {"Location": "/h2"}, b""),
+            "/h2": (302, {"Location": "/h3"}, b""),
+            "/h3": (302, {"Location": "/h4"}, b""),
+            "/h4": (302, {"Location": "/h5"}, b""),
+            "/h5": (302, {"Location": "file:///etc/passwd"}, b""),
+        }
+        row, _ = self.row(routes)
+        self.assertEqual(row.result, "error")
+        self.assertIn("unsupported scheme", row.answer)
+
     def test_a_server_refusing_head_is_asked_with_get(self) -> None:
         row, server = self.row({"/": (405, {}, b"")})
         self.assertEqual(server.verbs(), ["HEAD", "GET"])   # GET also answers 405 here
