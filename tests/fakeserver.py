@@ -100,6 +100,16 @@ def garbage(handler: Handler) -> None:
     handler.close_connection = True
 
 
+def cut_off(status: int) -> Callable[[Handler], None]:
+    """Announce nine bytes and send three."""
+
+    def answer(handler: Handler) -> None:
+        handler.wfile.write(b"HTTP/1.1 %d x\r\nContent-Length: 9\r\n\r\n[{}" % status)
+        handler.close_connection = True
+
+    return answer
+
+
 def slow(seconds: float) -> Callable[[Handler], None]:
     def answer(handler: Handler) -> None:
         time.sleep(seconds)

@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import json
 from functools import partial
+from http.client import IncompleteRead
 from typing import NamedTuple
 from urllib.parse import quote
 
 from .config import Surface
 from .keys import jwt_claims
-from .net import MAX_BODY, Answer, Unreachable, fetch, in_parallel
+from .net import HOLDS_DATA, MAX_BODY, Answer, Unreachable, fetch, in_parallel
 from .rules import FAIL, PASS, WARN, Row, Verdict, counted, unreachable
 
 
@@ -88,7 +89,7 @@ def _grade_table(table: str, answer: Answer, *, public: bool) -> Verdict:
     status = answer.status
     if status in (401, 403):
         return Verdict(PASS, str(status), f"{table}: closed to anonymous reads")
-    rows = _row_count(answer.body) if status in (200, 206) else None
+    rows = _row_count(answer.body) if status in HOLDS_DATA else None
     if rows is None:
         why = f"{table}: answered {status}, neither rows nor a refusal"
         return Verdict(WARN, str(status), why)
@@ -116,12 +117,16 @@ def database_rows(surface: Surface) -> list[Row]:
     if surface.postgrest_url is None or surface.anon_key is None:
         return []
     door = RestDoor(surface.postgrest_url.rstrip("/") + "/rest/v1/", surface.anon_key)
+    described = None
     try:
         answer = door.get()
     except Unreachable as error:
-        return [unreachable(error).row(surface.name, "T1", door.request())]
-    described = _described_tables(answer)
-    listing = _grade_list(answer, described, surface.tables)
+        listing = unreachable(error)
+        if not isinstance(error.__cause__, IncompleteRead):  # nobody is there to ask for a table
+            return [listing.row(surface.name, "T1", door.request())]
+    else:
+        described = _described_tables(answer)
+        listing = _grade_list(answer, described, surface.tables)
     tables = sorted({*(described or []), *surface.tables})
     return [
         listing.row(surface.name, "T1", door.request()),

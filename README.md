@@ -94,7 +94,7 @@ The config is one JSON object with a `surfaces` list. Relative folders are read 
 | `http_url` | The plain-http address H7 asks, starting with `http://`. Defaults to `http://<host>/` for each host in `urls`. |
 | `postgrest_url` | The project URL of a PostgREST or Supabase database; the tool asks `<postgrest_url>/rest/v1/`. Needs `anon_key`. |
 | `anon_key` | The public key the site's browser code uses: Supabase's anon JWT or its newer `sb_publishable_` key. A key that bypasses row security, a JWT carrying the `service_role` claim or an `sb_secret_` key, is refused before any request. |
-| `tables` | Tables to check in addition to those the OpenAPI description lists, and the whole list when the description is closed. |
+| `tables` | Tables to check in addition to those the OpenAPI description lists, and the whole list when the description is closed or cut off. |
 | `public_tables` | Tables meant to be readable by anyone, such as a product catalog. Rows from these pass. |
 | `must_refuse` | Data routes that must answer 401 or 403 to a request with no session. Redirects are not followed. |
 | `built_dir` | The folder of the built site (`out/`, `dist/`) to scan for secrets. |
@@ -119,7 +119,7 @@ surface-audit --version
 |---|---|
 | 0 | No failures. Warnings may be present. |
 | 1 | One or more failures. |
-| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, reset twice, or not finished within 15 seconds. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
+| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, reset twice, or not finished within 15 seconds. A database answer that is cut off counts as none. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
 | 130 | Stopped with Ctrl-C, with no report. |
 
 Warnings never change the exit code: a warning is a finding you read, not one that fails the build.

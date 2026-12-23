@@ -14,7 +14,17 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from fakeserver import Drip, FakeServer, Handler, closed_url, garbage, hang_up, reply, slow
+from fakeserver import (
+    Drip,
+    FakeServer,
+    Handler,
+    closed_url,
+    cut_off,
+    garbage,
+    hang_up,
+    reply,
+    slow,
+)
 from helpers import NOT_WEB_ADDRESSES
 
 from surface_audit import Unreachable, __version__, fetch, net
@@ -288,15 +298,17 @@ class TestNoAnswer(unittest.TestCase):
             fetch("HEAD", server.url())
         self.assertEqual(str(caught.exception), "malformed answer (BadStatusLine: '\\r\\n')")
 
-    def test_an_answer_that_is_cut_off_is_no_answer(self) -> None:
-        def cut(handler: Handler) -> None:
-            handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n[{}")
-            handler.close_connection = True
+    def test_data_that_is_cut_off_is_no_answer(self) -> None:
+        for status in (200, 206):
+            with self.subTest(status=status), FakeServer({"/": cut_off(status)}) as server:
+                with self.assertRaisesRegex(Malformed, "^cut off after 3 bytes$"):
+                    fetch("GET", server.url(), read_body=True)
+                self.assertEqual(fetch("GET", server.url()).status, status)  # no body was wanted
 
-        with FakeServer({"/": cut}) as server:
-            with self.assertRaisesRegex(Malformed, "3 bytes read, 6 more expected"):
-                fetch("GET", server.url(), read_body=True)
-            self.assertEqual(fetch("GET", server.url()).status, 200)  # nobody asked for the body
+    def test_a_refusal_is_a_refusal_even_when_its_text_is_cut_off(self) -> None:
+        with FakeServer({"/": cut_off(401)}) as server:
+            answer = fetch("GET", server.url(), read_body=True)
+        self.assertEqual((answer.status, answer.body), (401, b"[{}"))
 
     def test_each_kind_of_failure_is_named_in_plain_words(self) -> None:
         untrusted = ssl.SSLCertVerificationError()

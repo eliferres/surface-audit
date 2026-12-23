@@ -33,6 +33,7 @@ MAX_PARALLEL = 4  # requests at once; a small server queues 5 and drops the rest
 READ_ONLY = ("GET", "HEAD")
 WEB_SCHEMES = ("http", "https")
 REDIRECTS = (301, 302, 303, 307, 308)
+HOLDS_DATA = (200, 206)  # the body is what was asked for, whole or a part of it
 USER_AGENT = f"surface-audit/{__version__} (+https://github.com/eliferres/surface-audit)"
 
 DROPPED = (
@@ -241,10 +242,15 @@ def _send(
 
 
 def _read(response: http.client.HTTPResponse) -> bytes:
-    """Read a body up to MAX_BODY; IncompleteRead when the connection ended in the middle of it."""
-    body = response.read(MAX_BODY)
-    if response.length and len(body) < MAX_BODY:  # read() with a limit does not say so by itself
-        raise http.client.IncompleteRead(body, response.length)
+    """Read a body up to MAX_BODY. Data that was cut off in the middle is an IncompleteRead."""
+    try:
+        body = response.read(MAX_BODY)
+        if response.length and len(body) < MAX_BODY:  # read() with a limit does not say so itself
+            raise http.client.IncompleteRead(body, response.length)
+    except http.client.IncompleteRead as cut:
+        if response.status in HOLDS_DATA:
+            raise
+        return cut.partial  # a refusal is in the status, whatever became of its text
     return body
 
 
@@ -276,6 +282,8 @@ def _describe(cause: Exception) -> str:
         return f"timed out after {TIMEOUT:g} s"
     if isinstance(cause, ssl.SSLCertVerificationError):
         return f"TLS certificate not trusted: {cause.verify_message}"
+    if isinstance(cause, http.client.IncompleteRead):
+        return f"cut off after {len(cause.partial)} bytes"
     if isinstance(cause, http.client.HTTPException):
         return f"malformed answer ({type(cause).__name__}: {str(cause)[:80]!r})"
     named = (words for kind, words in PLAIN_WORDS.items() if isinstance(cause, kind))
