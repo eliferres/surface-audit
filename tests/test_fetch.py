@@ -253,6 +253,16 @@ class TestNoAnswer(unittest.TestCase):
             fetch("HEAD", server.url())
         self.assertEqual(str(caught.exception), "malformed answer (BadStatusLine: '\\r\\n')")
 
+    def test_an_answer_that_is_cut_off_is_no_answer(self) -> None:
+        def cut(handler: Handler) -> None:
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n[{}")
+            handler.close_connection = True
+
+        with FakeServer({"/": cut}) as server:
+            with self.assertRaisesRegex(Malformed, "3 bytes read, 6 more expected"):
+                fetch("GET", server.url(), read_body=True)
+            self.assertEqual(fetch("GET", server.url()).status, 200)  # nobody asked for the body
+
     def test_each_kind_of_failure_is_named_in_plain_words(self) -> None:
         untrusted = ssl.SSLCertVerificationError()
         untrusted.verify_message = "certificate has expired"

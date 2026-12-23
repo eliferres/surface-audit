@@ -201,8 +201,16 @@ def _send(
         url, method=method, headers={"User-Agent": USER_AGENT, **headers}
     )
     with _opener(deadline).open(request, timeout=TIMEOUT) as response:
-        body = response.read(MAX_BODY) if read_body and method == "GET" else b""
+        body = _read(response) if read_body and method == "GET" else b""
         return Answer(response.status, response.headers, body, url, 0, method)
+
+
+def _read(response: http.client.HTTPResponse) -> bytes:
+    """Read a body up to MAX_BODY; IncompleteRead when the connection ended in the middle of it."""
+    body = response.read(MAX_BODY)
+    if response.length and len(body) < MAX_BODY:  # read() with a limit does not say so by itself
+        raise http.client.IncompleteRead(body, response.length)
+    return body
 
 
 def _within_deadline(work: Callable[[_Deadline], T]) -> T:
