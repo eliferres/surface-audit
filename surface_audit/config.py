@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from .keys import bypass_reason
-from .net import is_web_url
+from .net import web_address
 from .rules import HEADER_RULES
 
 
@@ -66,16 +66,27 @@ def _check_scope(raw: RawSurface) -> None:
             raise ConfigError(f"skip names {rule!r}; only the header rules {known} can be skipped")
 
 
-def _check_urls(raw: RawSurface) -> None:
-    for field in ("urls", "must_refuse"):
-        for url in raw.get(field, []):
-            if not is_web_url(url):
-                raise ConfigError(f"{field} entry is not an http or https URL: {url}")
-    for field in ("http_url", "postgrest_url"):
-        if field in raw and not is_web_url(raw[field]):
-            raise ConfigError(f"{field} is not an http or https URL: {raw[field]}")
-    if "http_url" in raw and urlsplit(raw["http_url"]).scheme != "http":
-        raise ConfigError(f"http_url must start with http://, the door H7 asks: {raw['http_url']}")
+def _address(what: str, url: str) -> str:
+    """Return the address as it will be sent, so that a report shows the exact request."""
+    try:
+        return web_address(url)
+    except ValueError as error:
+        raise ConfigError(f"{what} {error}: {url}") from None
+
+
+def _addresses(raw: RawSurface, field: str) -> list[str]:
+    return [_address(f"{field} entry", url) for url in raw.get(field, [])]
+
+
+def _optional_address(raw: RawSurface, field: str) -> str | None:
+    return _address(field, raw[field]) if field in raw else None
+
+
+def _http_door(raw: RawSurface) -> str | None:
+    url = _optional_address(raw, "http_url")
+    if url and urlsplit(url).scheme != "http":
+        raise ConfigError(f"http_url must start with http://, the door H7 asks: {url}")
+    return url
 
 
 def _check_database(raw: RawSurface) -> None:
@@ -107,18 +118,18 @@ def _folder(raw: RawSurface, field: str, base: str) -> str | None:
 
 def _surface(raw: RawSurface, base: str) -> Surface:
     """Check one surface in full and return it; the caller adds its name to any error."""
-    for check in (_check_shape, _check_scope, _check_urls, _check_database):
+    for check in (_check_shape, _check_scope, _check_database):
         check(raw)
     return Surface(
         name=raw["name"],
-        urls=raw.get("urls", []),
+        urls=_addresses(raw, "urls"),
         skip=raw.get("skip", []),
-        http_url=raw.get("http_url"),
-        postgrest_url=raw.get("postgrest_url"),
+        http_url=_http_door(raw),
+        postgrest_url=_optional_address(raw, "postgrest_url"),
         anon_key=raw.get("anon_key"),
         tables=raw.get("tables", []),
         public_tables=raw.get("public_tables", []),
-        must_refuse=raw.get("must_refuse", []),
+        must_refuse=_addresses(raw, "must_refuse"),
         built_dir=_folder(raw, "built_dir", base),
         repo_dir=_folder(raw, "repo_dir", base),
     )
@@ -147,7 +158,7 @@ def _raw_surfaces(path: str) -> list[object]:
         raise ConfigError(f"{path} is empty")
     try:
         data = json.loads(text)
-    except ValueError as error:  # text that is not UTF-8 included
+    except ValueError as error:  # an unknown encoding included
         raise ConfigError(f"{path} is not valid JSON: {error}") from None
     if not isinstance(data, dict) or set(data) != {"surfaces"}:
         raise ConfigError(f'{path} must be an object with one field, "surfaces"')

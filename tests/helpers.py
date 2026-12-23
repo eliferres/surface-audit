@@ -15,12 +15,22 @@ from surface_audit import Surface
 
 ROOT = Path(__file__).resolve().parent.parent
 
+NOT_WEB_ADDRESSES = (
+    "http:foo",
+    "https:foo",
+    "https://",
+    "https:///x",
+    "http://:80/",
+    "http://[invalid",
+    "///x",
+)
 
-def headers(*pairs: tuple[str, str], **values: str) -> Message:
-    """A header block; Content_Security_Policy="x" becomes Content-Security-Policy: x."""
+
+def headers(*pairs: tuple[str, str]) -> Message:
+    """A header block, in which a name may come twice."""
     message = Message()
-    for name, value in (*pairs, *values.items()):
-        message[name.replace("_", "-")] = value
+    for name, value in pairs:
+        message[name] = value
     return message
 
 
@@ -53,13 +63,16 @@ def make_jwt(role: str) -> str:
     return f"{head}.{body}.{_b64(b'test-signature-not-real')}"
 
 
-def run_tool(folder: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run the command line in folder, as a user would."""
+def run_tool(
+    folder: Path, *args: str, stdout: int = subprocess.PIPE, **variables: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the command line in folder, as a user would, with these environment variables set."""
     return subprocess.run(
         [sys.executable, "-m", "surface_audit", *args],
         cwd=folder,
-        env={**os.environ, "PYTHONPATH": str(ROOT)},
-        capture_output=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT), **variables},
+        stdout=stdout,
+        stderr=subprocess.PIPE,
         text=True,
         check=False,
     )

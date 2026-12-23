@@ -1,4 +1,4 @@
-"""The HTTP layer: read-only verbs, redirects by hand, one retry on a reset, one deadline."""
+"""The HTTP layer: read-only verbs, redirects by hand, one retry when dropped, one deadline."""
 
 from __future__ import annotations
 
@@ -12,20 +12,11 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from fakeserver import FakeServer, Handler, closed_url, garbage, hang_up, reply, slow
+from fakeserver import Drip, FakeServer, Handler, closed_url, garbage, hang_up, reply, slow
+from helpers import NOT_WEB_ADDRESSES
 
-from surface_audit import Unreachable, fetch, net
-from surface_audit.net import Malformed
-
-NOT_WEB_ADDRESSES = (
-    "http:foo",
-    "https:foo",
-    "https://",
-    "https:///x",
-    "http://:80/",
-    "http://[invalid",
-    "///x",
-)
+from surface_audit import Unreachable, __version__, fetch, net
+from surface_audit.net import Malformed, web_address
 
 
 class TestVerbs(unittest.TestCase):
@@ -46,6 +37,21 @@ class TestVerbs(unittest.TestCase):
             fetch("GET", server.url("/a"))
         self.assertNotIn("Cookie", server.requests[1].headers)
 
+    def test_every_request_says_which_tool_sent_it(self) -> None:
+        with FakeServer({"/": (200, {}, b"")}) as server:
+            fetch("GET", server.url())
+        sent = server.requests[0].headers["User-Agent"]
+        home = "https://github.com/eliferres/surface-audit"
+        self.assertEqual(sent, f"surface-audit/{__version__} (+{home})")
+
+    def test_a_proxy_named_in_the_environment_is_used(self) -> None:
+        page = "http://a.example.com/page"
+        with FakeServer({page: (200, {}, b"")}) as proxy:
+            variables = {"http_proxy": proxy.url(""), "no_proxy": "other.example.com"}
+            with mock.patch.dict(os.environ, variables):
+                self.assertEqual(fetch("GET", page).status, 200)
+        self.assertEqual([request.path for request in proxy.requests], [page])
+
 
 class TestAddresses(unittest.TestCase):
     def test_only_http_and_https_addresses_are_requested(self) -> None:
@@ -64,12 +70,46 @@ class TestAddresses(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as local:
             for url in (f"file://{local.name}", "ftp://127.0.0.1/x", "data:text/plain,x"):
                 with self.subTest(url=url):
-                    self.assertIsNone(net._opener().open(url))
+                    self.assertIsNone(net._opener(net._Deadline()).open(url))
 
-    def test_accents_and_spaces_are_escaped_as_a_browser_does(self) -> None:
+    def test_an_address_is_trimmed_and_escaped_as_a_browser_does(self) -> None:
         with FakeServer({"/caf%C3%A9%20menu": (200, {}, b"")}) as server:
-            self.assertEqual(fetch("GET", server.url("/caf\u00e9 menu")).status, 200)
-            self.assertEqual(fetch("GET", server.url("/caf%C3%A9%20menu")).status, 200)
+            sent = server.url("/caf%C3%A9%20menu")
+            for typed in ("/caf\u00e9 menu", "/caf%C3%A9%20menu", "/caf\u00e9 menu \n"):
+                with self.subTest(typed=typed):
+                    self.assertEqual(fetch("GET", f" {server.url(typed)}").url, sent)
+
+    def test_an_address_with_a_character_no_one_sees_is_refused(self) -> None:
+        for hidden in ("\n", "\t", "\u00a0", "\u200b", "\ud800"):
+            with (
+                self.subTest(hidden=hidden),
+                self.assertRaisesRegex(ValueError, "holds a line break or another character"),
+            ):
+                web_address(f"https://a.example.com/api{hidden}/orders")
+
+    def test_the_host_must_be_a_plain_name_or_address(self) -> None:
+        for host in (
+            "caf\u00e9.example",
+            "\u4f8b\u3048.example",
+            "www..example.com",
+            "a b.example.com",
+            "a" * 64 + ".example.com",
+            "user@a.example.com",
+        ):
+            with (
+                self.subTest(host=host),
+                self.assertRaisesRegex(ValueError, "^has no plain host name"),
+            ):
+                web_address(f"https://{host}/")
+        for host in (
+            "xn--caf-dma.example",
+            "a_b.example.com.",
+            "a" * 63 + ".example.com:8443",
+            "127.0.0.1",
+            "[::1]:8080",
+        ):
+            with self.subTest(host=host):
+                self.assertEqual(web_address(f"https://{host}/"), f"https://{host}/")
 
 
 class TestRedirects(unittest.TestCase):
@@ -110,8 +150,8 @@ class TestRedirects(unittest.TestCase):
                         fetch("GET", server.url(), read_body=True)
                     self.assertEqual(server.verbs(), ["GET"])
 
-    def test_a_redirect_to_a_hostless_or_malformed_url_is_unreachable(self) -> None:
-        for target in NOT_WEB_ADDRESSES:
+    def test_a_redirect_that_names_no_host_is_unreachable(self) -> None:
+        for target in (*NOT_WEB_ADDRESSES, "//a.example.com:port/", "https://caf\u00e9.example/"):
             routes = {"/": (302, {"Location": target}, b"")}
             with self.subTest(target=target), FakeServer(routes) as server:
                 with self.assertRaises(Unreachable):
@@ -154,7 +194,12 @@ class TestNoAnswer(unittest.TestCase):
         self.assertEqual(server.verbs(), ["GET", "GET"])
 
     def test_any_kind_of_dropped_connection_is_retried(self) -> None:
-        for dropped in (ConnectionResetError(), ConnectionAbortedError(), BrokenPipeError()):
+        for dropped in (
+            ConnectionResetError(),
+            ConnectionAbortedError(),
+            BrokenPipeError(),
+            ssl.SSLEOFError(),
+        ):
             answers = [urllib.error.URLError(dropped), mock.DEFAULT]
             with (
                 self.subTest(dropped=dropped),
@@ -162,6 +207,22 @@ class TestNoAnswer(unittest.TestCase):
             ):
                 fetch("GET", "https://a.example.com/", follow=False)
                 self.assertEqual(send.call_count, 2)
+
+    def test_a_tls_handshake_that_the_server_cuts_is_retried(self) -> None:
+        def cut(listener: socket.socket) -> None:
+            for _ in range(2):
+                connection, _ = listener.accept()
+                with connection:
+                    calls.append(connection.recv(65536)[:1])
+
+        calls: list[bytes] = []
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            server = threading.Thread(target=cut, args=(listener,))
+            server.start()
+            with self.assertRaises(Unreachable):
+                fetch("GET", f"https://127.0.0.1:{listener.getsockname()[1]}/")
+            server.join(10)
+        self.assertEqual(calls, [b"\x16"] * 2)  # how a TLS handshake starts
 
     def test_a_second_reset_is_unreachable(self) -> None:
         with FakeServer({"/": hang_up}) as server, self.assertRaises(Unreachable):
@@ -172,15 +233,6 @@ class TestNoAnswer(unittest.TestCase):
         with FakeServer({"/": garbage}) as server, self.assertRaises(Malformed) as caught:
             fetch("HEAD", server.url())
         self.assertEqual(str(caught.exception), "malformed answer (BadStatusLine: '\\r\\n')")
-
-    def test_a_host_name_that_cannot_exist_is_unreachable(self) -> None:
-        for host in ("www..example.com", "a" * 64 + ".example", "\u4f8b\u3048.example"):
-            with (
-                self.subTest(host=host),
-                mock.patch.dict(os.environ, {"no_proxy": "*"}),
-                self.assertRaisesRegex(Unreachable, "^host name not valid"),
-            ):
-                fetch("GET", f"http://{host}/")
 
     def test_each_kind_of_failure_is_named_in_plain_words(self) -> None:
         untrusted = ssl.SSLCertVerificationError()
@@ -212,21 +264,23 @@ class TestDeadline(unittest.TestCase):
             fetch("GET", server.url())
 
     def test_a_server_dripping_bytes_is_cut_off(self) -> None:
-        # Four bytes a second never trip the timeout of a single read; only the deadline does.
-        def drip(handler: Handler) -> None:
-            handler.wfile.write(b"HTTP/1.1 200 OK\r\nX-Drip: ")
-            for _ in range(24):
-                handler.wfile.write(b"a")
-                handler.wfile.flush()
-                time.sleep(0.25)
-            handler.close_connection = True
-
+        # Twenty bytes a second never trip the timeout of a single read; only the deadline does.
+        drip = Drip()
         started = time.monotonic()
-        with FakeServer({"/": drip}) as server, mock.patch.object(net, "TIMEOUT", 1.0):
-            with self.assertRaisesRegex(Unreachable, "^timed out after 1 s$"):
+        with FakeServer({"/": drip}) as server, mock.patch.object(net, "TIMEOUT", 0.5):
+            with self.assertRaisesRegex(Unreachable, "^timed out after 0.5 s$"):
                 fetch("GET", server.url())
-            self.assertLess(time.monotonic() - started, 3.0)
+            self.assertLess(time.monotonic() - started, 5.0)
+            self.assertTrue(drip.hung_up.wait(5), "the connection was left open")
         self.assertEqual(server.verbs(), ["GET"])  # a deadline is not a reset, so no retry
+
+    def test_a_connection_that_opens_too_late_is_closed(self) -> None:
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            deadline = net._Deadline()
+            deadline.end()
+            deadline.watch(ours)
+            self.assertEqual(theirs.recv(1), b"")  # the other side sees the end
 
     def test_the_deadline_covers_the_name_lookup(self) -> None:
         release = threading.Event()
@@ -240,10 +294,35 @@ class TestDeadline(unittest.TestCase):
         with (
             mock.patch("socket.getaddrinfo", stuck),
             mock.patch.object(net, "TIMEOUT", 0.2),
+            mock.patch.dict(os.environ, {"no_proxy": "*"}),
             self.assertRaisesRegex(Unreachable, "^timed out after 0.2 s$"),
         ):
             fetch("GET", "http://slow-lookup.example.com/")
         self.assertLess(time.monotonic() - started, 5.0)
+
+
+class TestInParallel(unittest.TestCase):
+    def test_the_results_keep_the_order_and_four_run_at_once(self) -> None:
+        together = threading.Barrier(4, timeout=10)  # breaks if fewer than four run at once
+        lock = threading.Lock()
+        running, most = 0, 0
+
+        def work(number: int) -> int:
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+            together.wait()
+            with lock:
+                running -= 1
+            return number
+
+        self.assertEqual(net.in_parallel(work, range(20)), list(range(20)))
+        self.assertEqual(most, 4)
+
+    def test_an_error_reaches_the_caller(self) -> None:
+        with self.assertRaises(ZeroDivisionError):
+            net.in_parallel(lambda number: 1 // number, [1, 0])
 
 
 if __name__ == "__main__":

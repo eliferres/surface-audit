@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import re
 import socket
 import ssl
 import string
@@ -15,10 +16,12 @@ import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future
+from contextlib import suppress
 from email.message import Message
 from functools import cache, partial
-from typing import NamedTuple, TypeVar
-from urllib.parse import quote, urljoin, urlsplit
+from typing import Any, NamedTuple, TypeVar
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from .version import __version__
 
@@ -32,13 +35,15 @@ REDIRECTS = (301, 302, 303, 307, 308)
 USER_AGENT = f"surface-audit/{__version__} (+https://github.com/eliferres/surface-audit)"
 
 # The server closed the connection before it answered: worth one more try.
-DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError)
 
 PLAIN_WORDS: dict[type[Exception], str] = {
     ConnectionRefusedError: "connection refused",
     socket.gaierror: "host name not found",
-    UnicodeError: "host name not valid (one with accents must be given in its xn-- form)",
 }
+
+# A host name in plain letters or an IPv6 address in brackets, then perhaps a port.
+_HOST = re.compile(r"([\w-]{1,63}(\.[\w-]{1,63})*\.?|\[[\w:.%]+\])(:\d*)?", re.ASCII)
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -63,60 +68,150 @@ class Answer(NamedTuple):
     method: str  # the verb that got this answer
 
 
+def _start(work: Callable[[], T]) -> Future[T]:
+    """Run work() in a thread that never keeps the process alive, and return its result to come."""
+    outcome: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(work())
+        except BaseException as error:
+            outcome.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return outcome
+
+
 def in_parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
-    """Return work(item) for each item, in order, with at most MAX_PARALLEL running at once."""
-    with concurrent.futures.ThreadPoolExecutor(MAX_PARALLEL) as pool:
-        return list(pool.map(work, items))
+    """Return work(item) for each item, in order, with at most MAX_PARALLEL running at once.
+
+    An executor would do the same, but it holds up Ctrl-C until every item is done.
+    """
+    slots = threading.Semaphore(MAX_PARALLEL)
+
+    def run(item: T) -> R:
+        try:
+            return work(item)
+        finally:
+            slots.release()
+
+    outcomes = []
+    for item in items:
+        slots.acquire()
+        outcomes.append(_start(partial(run, item)))
+    return [outcome.result() for outcome in outcomes]
+
+
+class _Deadline:
+    """Ends the connection of a request that nobody waits for any more, whatever it is doing."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._passed = False
+        self._connection: socket.socket | None = None
+
+    def watch(self, connection: socket.socket) -> None:
+        """Take the request's connection, which may have opened too late."""
+        with self._lock:
+            self._connection = connection
+            self._end_if_passed()
+
+    def end(self) -> None:
+        """End the connection now, or as soon as it opens."""
+        with self._lock:
+            self._passed = True
+            self._end_if_passed()
+
+    def _end_if_passed(self) -> None:
+        if self._passed and self._connection is not None:
+            with suppress(OSError):  # it has ended already
+                self._connection.shutdown(socket.SHUT_RDWR)
+
+
+class _Http(http.client.HTTPConnection):
+    """A connection that hands its socket to a deadline before anything is sent."""
+
+    deadline: _Deadline
+
+    def connect(self) -> None:
+        """Connect, which over https includes the TLS handshake."""
+        super().connect()
+        self.deadline.watch(self.sock)
+
+
+class _Https(_Http, http.client.HTTPSConnection):
+    """The same over TLS."""
 
 
 @cache
-def _opener() -> urllib.request.OpenerDirector:
-    """Build the one opener, which speaks http and https and nothing else.
+def _tls() -> ssl.SSLContext:
+    """Load the trusted certificates, once for the whole run."""
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    return context
+
+
+class _WebHandler(urllib.request.AbstractHTTPHandler):
+    """Opens http and https addresses for one request, over a connection its deadline can end."""
+
+    def __init__(self, deadline: _Deadline) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def _connection(self, kind: type[_Http], host: str, **options: Any) -> _Http:
+        connection = kind(host, **options)
+        connection.deadline = self._deadline
+        return connection
+
+    def http_open(self, request: urllib.request.Request) -> http.client.HTTPResponse:
+        """Send an http request."""
+        return self.do_open(partial(self._connection, _Http), request)
+
+    def https_open(self, request: urllib.request.Request) -> http.client.HTTPResponse:
+        """Send an https request."""
+        return self.do_open(partial(self._connection, _Https), request, context=_tls())
+
+    http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
+
+
+def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
+    """Build an opener that speaks http and https and nothing else.
 
     build_opener() would add handlers for redirects, error statuses, file: and ftp:. Without them
     every status is an answer, a redirect comes back to be checked first, and no address can reach
     the local disk. There is no cookie handler either, so no session is carried between requests.
     """
-    context = ssl.create_default_context()
-    context.set_alpn_protocols(["http/1.1"])
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.ProxyHandler())
-    opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler(context=context))
+    opener.add_handler(_WebHandler(deadline))
     return opener
 
 
-def _send(method: str, url: str, headers: Mapping[str, str], read_body: bool) -> Answer:
+def _send(
+    method: str, url: str, headers: Mapping[str, str], read_body: bool, deadline: _Deadline
+) -> Answer:
     request = urllib.request.Request(
-        quote(url, safe=string.punctuation),  # spaces and accents as a browser would send them
-        method=method,
-        headers={"User-Agent": USER_AGENT, **headers},
+        url, method=method, headers={"User-Agent": USER_AGENT, **headers}
     )
-    with _opener().open(request, timeout=TIMEOUT) as response:
+    with _opener(deadline).open(request, timeout=TIMEOUT) as response:
         body = response.read(MAX_BODY) if read_body and method == "GET" else b""
         return Answer(response.status, response.headers, body, url, 0, method)
 
 
-def _within_deadline(work: Callable[[], T]) -> T:
-    """Run work() and stop waiting for it TIMEOUT seconds after it started.
+def _within_deadline(work: Callable[[_Deadline], T]) -> T:
+    """Run work and return its result, or stop it TIMEOUT seconds after it started.
 
     A socket timeout restarts on every byte received, so on its own it lets a server that sends one
-    byte every few seconds hold a run for as long as it likes. The thread left behind is a daemon:
-    it holds one connection at most and ends with the process.
+    byte every few seconds hold a run for as long as it likes. Nothing can stop a name lookup, so
+    the work has a thread of its own, which is left behind.
     """
-    done: concurrent.futures.Future[T] = concurrent.futures.Future()
-
-    def run() -> None:
-        try:
-            done.set_result(work())
-        except Exception as error:
-            done.set_exception(error)
-
-    threading.Thread(target=run, daemon=True).start()
+    deadline = _Deadline()
     try:
-        return done.result(TIMEOUT)
+        return _start(partial(work, deadline)).result(TIMEOUT)
     except concurrent.futures.TimeoutError:
         raise TimeoutError from None
+    finally:
+        deadline.end()
 
 
 def _root_cause(error: Exception) -> Exception:
@@ -137,7 +232,7 @@ def _describe(cause: Exception) -> str:
     return next(named, " ".join(str(cause).split()) or type(cause).__name__)
 
 
-def _attempt(send: Callable[[], Answer]) -> Answer:
+def _attempt(send: Callable[[_Deadline], Answer]) -> Answer:
     """Send once; any failure to get an answer becomes an Unreachable that keeps it as the cause."""
     try:
         return _within_deadline(send)
@@ -168,13 +263,31 @@ def is_web_url(url: str) -> bool:
     return parts.scheme in WEB_SCHEMES and bool(parts.hostname)
 
 
+def web_address(text: str) -> str:
+    """Return an address as it is sent: trimmed, with spaces and accents escaped as browsers do.
+
+    Raises ValueError for one that cannot be asked; its message goes on from "the address".
+    """
+    text = text.strip()
+    if not text.isprintable():
+        raise ValueError("holds a line break or another character no address has")
+    url = quote(text, safe=string.punctuation)
+    if not is_web_url(url):
+        raise ValueError("is not an http or https URL")
+    if not _HOST.fullmatch(unquote(urlsplit(url).netloc)):
+        # Browsers and Python turn some accents into different hosts, so none is guessed.
+        raise ValueError(
+            "has no plain host name (accents need the xn-- form, and a user name is never sent)"
+        )
+    return url
+
+
 def resolve_redirect(base: str, location: str) -> str:
     """Return the address a Location header names, or raise Unreachable when it is not a web one."""
     # http.client reads headers as ISO-8859-1: this recovers the bytes sent and escapes them.
     location = quote(location.strip(), safe=string.punctuation, encoding="iso-8859-1")
     try:
         parts = urlsplit(location)
-        _ = parts.port
         target = urljoin(base, location)
     except ValueError:
         raise Unreachable(f"redirect to malformed address {location!r}") from None
@@ -182,7 +295,10 @@ def resolve_redirect(base: str, location: str) -> str:
         raise Unreachable(f"redirected off the web: unsupported scheme {parts.scheme!r}")
     if (parts.scheme or location.startswith("//")) and not parts.hostname:
         raise Unreachable(f"redirect to incomplete address {location!r}")
-    return target
+    try:
+        return web_address(target)
+    except ValueError as error:
+        raise Unreachable(f"redirect to {location!r}, which {error}") from None
 
 
 def walk(
@@ -223,8 +339,10 @@ def fetch(
     """
     if method not in READ_ONLY:
         raise ValueError(f"surface-audit only sends GET and HEAD, not {method}")
-    if not is_web_url(url):
-        raise ValueError(f"surface-audit only requests http and https addresses, not {url}")
+    try:
+        url = web_address(url)
+    except ValueError as error:
+        raise ValueError(f"{url!r} {error}") from None
     send = partial(_request, method, headers or {}, read_body)
     if not follow:
         return send(url)

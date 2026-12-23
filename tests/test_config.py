@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import tempfile
 import unittest
@@ -69,9 +70,24 @@ class TestLoad(ConfigCase):
         self.assertEqual((surface.skip, surface.must_refuse), ([], []))
         self.assertEqual((surface.built_dir, surface.anon_key), (None, None))
 
-    def test_a_file_saved_with_a_byte_order_mark_loads(self) -> None:
+    def test_a_file_saved_in_any_unicode_encoding_loads(self) -> None:
         text = json.dumps({"surfaces": [{"name": "a", "urls": [PAGE]}]})
-        self.assertEqual(self.load(text.encode("utf-8-sig"))[0].urls, [PAGE])
+        for encoding in ("utf-8-sig", "utf-16", "utf-32"):
+            with self.subTest(encoding=encoding):
+                self.assertEqual(self.load(text.encode(encoding))[0].urls, [PAGE])
+
+    def test_an_address_is_kept_as_it_will_be_sent(self) -> None:
+        surface = self.load_one(
+            urls=[f" {PAGE}caf\u00e9 menu"],
+            must_refuse=[f"{PAGE}api/orders \n"],
+            http_url=" http://a.example.com/",
+            postgrest_url=f"{DATABASE}\n",
+            anon_key=make_jwt("anon"),
+        )
+        self.assertEqual(surface.urls, [f"{PAGE}caf%C3%A9%20menu"])
+        self.assertEqual(surface.must_refuse, [f"{PAGE}api/orders"])
+        self.assertEqual(surface.http_url, "http://a.example.com/")
+        self.assertEqual(surface.postgrest_url, DATABASE)
 
 
 class TestFile(ConfigCase):
@@ -145,6 +161,13 @@ class TestFields(ConfigCase):
                     message = self.surface_error(**{"urls": [PAGE], field: value})
                     self.assertRegex(message, f"^{field} .*is not an http or https URL: ")
 
+    def test_an_address_with_no_plain_host_is_refused_with_the_way_to_write_it(self) -> None:
+        self.assertEqual(
+            self.surface_error(urls=["https://caf\u00e9.example/"]),
+            "urls entry has no plain host name (accents need the xn-- form, and a user name is "
+            "never sent): https://caf\u00e9.example/",
+        )
+
     def test_the_http_door_must_be_plain_http(self) -> None:
         message = self.surface_error(urls=[PAGE], http_url=PAGE)
         self.assertEqual(message, f"http_url must start with http://, the door H7 asks: {PAGE}")
@@ -200,9 +223,11 @@ class TestJwtClaims(unittest.TestCase):
         self.assertEqual(claims and claims["role"], "anon")
 
     def test_anything_else_is_none(self) -> None:
-        # The last two decode to null and [], which are JSON but not claims.
-        for text in ("", "a.b", "a.b.c", "x.!!!.y", "a.\u00e9.c", "a.bnVsbA.c", "a.W10.c"):
-            with self.subTest(text=text):
+        # The last three hold null, [] and 200,001 lists in one another.
+        nested = f"a.{base64.urlsafe_b64encode(b'[' * 200_001).decode()}.c"
+        others = ("", "a.b", "a.b.c", "x.!!!.y", "a.\u00e9.c", "a.bnVsbA.c", "a.W10.c", nested)
+        for text in others:
+            with self.subTest(text=text[:20]):
                 self.assertIsNone(jwt_claims(text))
 
 

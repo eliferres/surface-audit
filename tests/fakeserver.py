@@ -108,6 +108,23 @@ def slow(seconds: float) -> Callable[[Handler], None]:
     return answer
 
 
+class Drip:
+    """Answer with one byte every 50 ms for ten seconds, or until the client hangs up."""
+
+    def __init__(self) -> None:
+        self.hung_up = threading.Event()
+
+    def __call__(self, handler: Handler) -> None:
+        handler.close_connection = True
+        try:
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\nX-Drip: ")
+            for _ in range(200):
+                handler.wfile.write(b"a")
+                time.sleep(0.05)
+        except OSError:
+            self.hung_up.set()
+
+
 def closed_url(path: str = "/") -> str:
     """An address on a port with nothing listening."""
     with socket.socket() as probe:

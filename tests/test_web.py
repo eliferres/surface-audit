@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from fakeserver import FakeServer, Handler, Reply, Route, closed_url, garbage, reply
-from helpers import surface
+from helpers import NOT_WEB_ADDRESSES, surface
 
 from surface_audit import Row
 from surface_audit.web import http_urls, page_rows, redirect_row, refusal_row
@@ -17,15 +17,6 @@ FULL_SET = {
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
-NOT_WEB_ADDRESSES = (
-    "http:foo",
-    "https:foo",
-    "https://",
-    "https:///x",
-    "http://:80/",
-    "http://[invalid",
-    "///x",
-)
 
 
 def redirect(target: str, status: int = 302) -> Reply:
@@ -123,9 +114,11 @@ class TestH7Redirect(unittest.TestCase):
         self.assertIn("no Location header", row.detail)
 
     def test_a_server_refusing_head_is_asked_with_get(self) -> None:
-        row, server = self.ask({"/": (405, {}, b"")})
-        self.assertEqual(server.verbs(), ["HEAD", "GET"])  # GET also answers 405 here
-        self.assertEqual(row.result, "fail")
+        for refusal in (405, 501):
+            with self.subTest(refusal=refusal):
+                row, server = self.ask({"/": (refusal, {}, b"")})
+                self.assertEqual(server.verbs(), ["HEAD", "GET"])  # which it refuses as well
+                self.assertEqual(row.result, "fail")
 
     def test_a_malformed_answer_to_head_is_asked_again_with_get(self) -> None:
         def answer(handler: Handler) -> None:
