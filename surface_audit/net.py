@@ -1,33 +1,62 @@
 """HTTP for the audit: GET and HEAD only, no cookies, redirects followed by hand.
 
-Every request the tool makes goes through fetch(), which refuses any other
-verb, so the audit cannot change anything on the surfaces it reads.
+Every request the tool makes goes through fetch(), which refuses any other verb, so the audit cannot
+change anything on the surfaces it reads.
 """
+
 from __future__ import annotations
 
+import concurrent.futures
 import http.client
+import re
 import socket
 import ssl
+import string
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future
+from contextlib import suppress
 from email.message import Message
-from typing import Dict, NamedTuple, Optional
-from urllib.parse import urljoin, urlsplit
+from functools import cache, partial
+from typing import Any, NamedTuple, TypeVar
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
-from . import __version__
+from .version import __version__
 
-TIMEOUT = 15.0                    # seconds for a whole request: connect, headers and body
-MAX_HOPS = 5                      # redirects followed before giving up
-MAX_BODY = 10 * 1024 * 1024       # bytes read from a body; an OpenAPI description of a large schema fits
+TIMEOUT = 15.0  # seconds for a whole request: name lookup, connect, headers and body
+MAX_HOPS = 5  # redirects followed before giving up
+MAX_BODY = 10 * 1024 * 1024  # bytes read from a body; the description of a large schema fits
+MAX_PARALLEL = 4  # requests at once; a small server queues 5 and drops the rest
 READ_ONLY = ("GET", "HEAD")
-WEB_SCHEMES = ("http", "https")    # the opener also knows file: and ftp:, so fetch() checks every address
+WEB_SCHEMES = ("http", "https")
 REDIRECTS = (301, 302, 303, 307, 308)
-USER_AGENT = "surface-audit/%s (+https://github.com/eliferres/surface-audit)" % __version__
+USER_AGENT = f"surface-audit/{__version__} (+https://github.com/eliferres/surface-audit)"
+
+# The server closed the connection before it answered: worth one more try.
+DROPPED = (
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,  # a TLS handshake that is cut, in Python 3.9 with OpenSSL 3
+)
+
+PLAIN_WORDS: dict[type[Exception], str] = {
+    ConnectionRefusedError: "connection refused",
+    socket.gaierror: "host name not found",
+}
+
+# A host name in plain letters or an IPv6 address in brackets, then perhaps a port.
+_HOST = re.compile(r"([\w-]{1,63}(\.[\w-]{1,63})*\.?|\[[\w:.%]+\])(:\d*)?", re.ASCII)
+
+T = TypeVar("T")
+R = TypeVar("R")
 
 
 class Unreachable(Exception):
-    """No HTTP answer to grade: refused, reset twice, timed out, a TLS failure, or a redirect loop."""
+    """No HTTP answer to grade: refused, reset twice, timed out, a TLS failure, a redirect loop."""
 
 
 class Malformed(Unreachable):
@@ -35,203 +64,296 @@ class Malformed(Unreachable):
 
 
 class Answer(NamedTuple):
+    """One HTTP answer, whatever its status."""
+
     status: int
     headers: Message
     body: bytes
-    url: str     # the URL that gave this answer, after any redirects
-    hops: int    # redirects followed to reach it
+    url: str  # the URL that gave this answer, after any redirects
+    hops: int  # redirects followed to reach it
     method: str  # the verb that got this answer
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Hand every 3xx back to fetch(), which counts the hops and reports the final URL."""
+def _start(work: Callable[[], T]) -> Future[T]:
+    """Run work() in a thread that never keeps the process alive, and return its result to come."""
+    outcome: Future[T] = Future()
 
-    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[override]
-        return None
+    def run() -> None:
+        try:
+            outcome.set_result(work())
+        except BaseException as error:
+            outcome.set_exception(error)
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+    threading.Thread(target=run, daemon=True).start()
+    return outcome
+
+
+def in_parallel(work: Callable[[T], R], items: Iterable[T]) -> list[R]:
+    """Return work(item) for each item, in order, with at most MAX_PARALLEL running at once.
+
+    An executor would do the same, but it holds up Ctrl-C until every item is done.
+    """
+    slots = threading.Semaphore(MAX_PARALLEL)
+
+    def run(item: T) -> R:
+        try:
+            return work(item)
+        finally:
+            slots.release()
+
+    outcomes = []
+    for item in items:
+        slots.acquire()
+        outcomes.append(_start(partial(run, item)))
+    return [outcome.result() for outcome in outcomes]
 
 
 class _Deadline:
-    """Shut the request's socket once the whole request has run TIMEOUT seconds.
-
-    The socket timeout restarts on every byte received, so on its own it lets a
-    server that sends one byte every few seconds hold a run for as long as it likes.
-    """
+    """Ends the connection of a request that nobody waits for any more, whatever it is doing."""
 
     def __init__(self) -> None:
-        self.expired = False
-        self._sock: Optional[socket.socket] = None
         self._lock = threading.Lock()
-        self._timer = threading.Timer(TIMEOUT, self._expire)
-        self._timer.daemon = True
+        self._passed = False
+        self._connection: socket.socket | None = None
 
-    def __enter__(self) -> "_Deadline":
-        self._timer.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self._timer.cancel()
-
-    def watch(self, sock: socket.socket) -> None:
+    def watch(self, connection: socket.socket) -> None:
+        """Take the request's connection, which may have opened too late."""
         with self._lock:
-            self._sock = sock
-            if self.expired:
-                self._shut()
+            self._connection = connection
+            self._end_if_passed()
 
-    def _expire(self) -> None:
+    def end(self) -> None:
+        """End the connection now, or as soon as it opens."""
         with self._lock:
-            self.expired = True
-            if self._sock is not None:
-                self._shut()
+            self._passed = True
+            self._end_if_passed()
 
-    def _shut(self) -> None:
-        try:
-            self._sock.shutdown(socket.SHUT_RDWR)  # type: ignore[union-attr]
-        except OSError:
-            pass
+    def _end_if_passed(self) -> None:
+        if self._passed and self._connection is not None:
+            with suppress(OSError):  # it has ended already
+                self._connection.shutdown(socket.SHUT_RDWR)
+
+
+class _Http(http.client.HTTPConnection):
+    """A connection that hands its socket to a deadline before anything is sent."""
+
+    deadline: _Deadline
+
+    def connect(self) -> None:
+        """Connect, which over https includes the TLS handshake."""
+        super().connect()
+        self.deadline.watch(self.sock)
+
+
+class _Https(_Http, http.client.HTTPSConnection):
+    """The same over TLS."""
+
+
+@cache
+def _tls() -> ssl.SSLContext:
+    """Load the trusted certificates, once for the whole run."""
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    return context
+
+
+class _WebHandler(urllib.request.AbstractHTTPHandler):
+    """Opens http and https addresses for one request, over a connection its deadline can end."""
+
+    def __init__(self, deadline: _Deadline) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def _connection(self, kind: type[_Http], host: str, **options: Any) -> _Http:
+        connection = kind(host, **options)
+        connection.deadline = self._deadline
+        return connection
+
+    def http_open(self, request: urllib.request.Request) -> http.client.HTTPResponse:
+        """Send an http request."""
+        return self.do_open(partial(self._connection, _Http), request)
+
+    def https_open(self, request: urllib.request.Request) -> http.client.HTTPResponse:
+        """Send an https request."""
+        return self.do_open(partial(self._connection, _Https), request, context=_tls())
+
+    http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
 
 
 def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
-    """An opener whose connections hand their socket to the deadline. It has no cookie handler, so no
-    session is ever carried between requests."""
+    """Build an opener that speaks http and https and nothing else.
 
-    class Plain(http.client.HTTPConnection):
-        def connect(self) -> None:
-            super().connect()
-            deadline.watch(self.sock)
-
-    class Tls(http.client.HTTPSConnection):
-        def connect(self) -> None:
-            super().connect()
-            deadline.watch(self.sock)
-
-    class PlainHandler(urllib.request.HTTPHandler):
-        def http_open(self, req):  # type: ignore[no-untyped-def]
-            return self.do_open(Plain, req)
-
-    class TlsHandler(urllib.request.HTTPSHandler):
-        def https_open(self, req):  # type: ignore[no-untyped-def]
-            return self.do_open(Tls, req, context=self._context)  # type: ignore[attr-defined]
-
-    return urllib.request.build_opener(_NoRedirect, PlainHandler, TlsHandler)
+    build_opener() would add handlers for redirects, error statuses, file: and ftp:. Without them
+    every status is an answer, a redirect comes back to be checked first, and no address can reach
+    the local disk. There is no cookie handler either, so no session is carried between requests.
+    """
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.ProxyHandler())
+    opener.add_handler(urllib.request.UnknownHandler())  # refuses a proxy of another kind by name
+    opener.add_handler(_WebHandler(deadline))
+    return opener
 
 
-_NETWORK_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException)
+def _send(
+    method: str, url: str, headers: Mapping[str, str], read_body: bool, deadline: _Deadline
+) -> Answer:
+    request = urllib.request.Request(
+        url, method=method, headers={"User-Agent": USER_AGENT, **headers}
+    )
+    with _opener(deadline).open(request, timeout=TIMEOUT) as response:
+        body = response.read(MAX_BODY) if read_body and method == "GET" else b""
+        return Answer(response.status, response.headers, body, url, 0, method)
 
 
-def _describe(cause: object) -> str:
+def _within_deadline(work: Callable[[_Deadline], T]) -> T:
+    """Run work and return its result, or stop it TIMEOUT seconds after it started.
+
+    A socket timeout restarts on every byte received, so on its own it lets a server that sends one
+    byte every few seconds hold a run for as long as it likes. Nothing can stop a name lookup, so
+    the work has a thread of its own, which is left behind.
+    """
+    deadline = _Deadline()
+    try:
+        return _start(partial(work, deadline)).result(TIMEOUT)
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError from None
+    finally:
+        deadline.end()
+
+
+def _root_cause(error: Exception) -> Exception:
+    """Take off the wrapper urllib puts around a network failure."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return reason if isinstance(reason, Exception) else OSError(reason)
+
+
+def _describe(cause: Exception) -> str:
+    """Say in one line why there was no answer."""
     if isinstance(cause, (socket.timeout, TimeoutError)):
-        return "timed out after %g s" % TIMEOUT
-    if isinstance(cause, ConnectionRefusedError):
-        return "connection refused"
-    if isinstance(cause, socket.gaierror):
-        return "host name not found"
+        return f"timed out after {TIMEOUT:g} s"
     if isinstance(cause, ssl.SSLCertVerificationError):
-        return "TLS certificate not trusted: %s" % cause.verify_message
+        return f"TLS certificate not trusted: {cause.verify_message}"
     if isinstance(cause, http.client.HTTPException):
-        return "malformed answer (%s: %r)" % (type(cause).__name__, str(cause)[:80])
-    return " ".join(str(cause).split()) or type(cause).__name__   # one line, whatever the cause holds
+        return f"malformed answer ({type(cause).__name__}: {str(cause)[:80]!r})"
+    named = (words for kind, words in PLAIN_WORDS.items() if isinstance(cause, kind))
+    return next(named, " ".join(str(cause).split()) or type(cause).__name__)
 
 
-def _once(method: str, url: str, headers: Dict[str, str], read_body: bool) -> Answer:
-    request = urllib.request.Request(url, method=method, headers={"User-Agent": USER_AGENT, **headers})
-    with _Deadline() as deadline:
-        try:
-            try:
-                response = _opener(deadline).open(request, timeout=TIMEOUT)
-            except urllib.error.HTTPError as error:   # a 3xx, 4xx or 5xx is an answer, not a failure
-                response = error
-            try:
-                body = response.read(MAX_BODY) if read_body and method == "GET" else b""
-            finally:
-                response.close()
-        except _NETWORK_ERRORS:
-            if deadline.expired:   # whatever the shut socket raised, the cause is the deadline
-                raise socket.timeout() from None
+def _attempt(send: Callable[[_Deadline], Answer]) -> Answer:
+    """Send once; any failure to get an answer becomes an Unreachable that keeps it as the cause."""
+    try:
+        return _within_deadline(send)
+    except (OSError, http.client.HTTPException, UnicodeError) as error:
+        cause = _root_cause(error)
+        kind = Malformed if isinstance(cause, http.client.HTTPException) else Unreachable
+        raise kind(_describe(cause)) from cause
+
+
+def _request(method: str, headers: Mapping[str, str], read_body: bool, url: str) -> Answer:
+    """Send once, and once more when the connection is dropped (a CDN edge recycling a socket)."""
+    send = partial(_send, method, url, headers, read_body)
+    try:
+        return _attempt(send)
+    except Unreachable as error:
+        if not isinstance(error.__cause__, DROPPED):
             raise
-        if deadline.expired:       # a body cut short by the deadline is not an answer
-            raise socket.timeout()
-    return Answer(response.getcode(), response.headers, body, url, 0, method)
-
-
-
-def _cause(error: Exception) -> object:
-    return error.reason if isinstance(error, urllib.error.URLError) else error
-
-
-def _unreachable(cause: object) -> Unreachable:
-    kind = Malformed if isinstance(cause, http.client.HTTPException) else Unreachable
-    return kind(_describe(cause))
-
-
-def _with_retry(method: str, url: str, headers: Dict[str, str], read_body: bool) -> Answer:
-    """One request, retried once when the connection is reset (a CDN edge recycling a socket)."""
-    try:
-        return _once(method, url, headers, read_body)
-    except _NETWORK_ERRORS as error:
-        if not isinstance(_cause(error), ConnectionResetError):
-            raise _unreachable(_cause(error)) from None
-    try:
-        return _once(method, url, headers, read_body)
-    except _NETWORK_ERRORS as error:
-        raise _unreachable(_cause(error)) from None
+    return _attempt(send)
 
 
 def is_web_url(url: str) -> bool:
-    """True when url parses cleanly as an http or https address with a host."""
+    """Whether url parses cleanly as an http or https address with a host."""
     try:
         parts = urlsplit(url)
-        _ = parts.port
+        _ = parts.port  # raises ValueError when the port is not a number
     except ValueError:
         return False
     return parts.scheme in WEB_SCHEMES and bool(parts.hostname)
 
 
+def web_address(text: str) -> str:
+    """Return an address as it is sent: trimmed, with spaces and accents escaped as browsers do.
+
+    Raises ValueError for one that cannot be asked; its message goes on from "the address".
+    """
+    text = text.strip()
+    if not text.isprintable():
+        raise ValueError("holds a line break or another character that does not print")
+    url = quote(text, safe=string.punctuation)
+    if not is_web_url(url):
+        raise ValueError("is not an http or https URL")
+    if not _HOST.fullmatch(unquote(urlsplit(url).netloc)):
+        # Browsers and Python turn some accents into different hosts, so none is guessed.
+        raise ValueError(
+            "has no plain host name (accents need the xn-- form, and a user name is never sent)"
+        )
+    return url
+
+
 def resolve_redirect(base: str, location: str) -> str:
-    """Resolve a Location header against base, rejecting malformed, non-web, or hostless targets."""
-    location = location.strip()
+    """Return the address a Location header names, or raise Unreachable when it is not a web one."""
+    # http.client reads headers as ISO-8859-1: this recovers the bytes sent and escapes them.
+    location = quote(location.strip(), safe=string.punctuation, encoding="iso-8859-1")
     try:
-        raw = urlsplit(location)
-        _ = raw.port
-    except ValueError:
-        raise Unreachable("redirect to malformed address %r" % location) from None
-    if raw.scheme:
-        if raw.scheme not in WEB_SCHEMES:
-            raise Unreachable("redirected off the web: unsupported scheme %r" % raw.scheme)
-        if not raw.hostname:
-            raise Unreachable("redirect to incomplete address %r" % location)
-    elif location.startswith("//") and not raw.hostname:
-        raise Unreachable("redirect to incomplete address %r" % location)
-    try:
+        parts = urlsplit(location)
         target = urljoin(base, location)
     except ValueError:
-        raise Unreachable("redirect to malformed address %r" % location) from None
-    if not is_web_url(target):
-        raise Unreachable("redirected off the web, to %s" % target)
-    return target
+        raise Unreachable(f"redirect to malformed address {location!r}") from None
+    if parts.scheme and parts.scheme not in WEB_SCHEMES:
+        raise Unreachable(f"redirected off the web: unsupported scheme {parts.scheme!r}")
+    if (parts.scheme or location.startswith("//")) and not parts.hostname:
+        raise Unreachable(f"redirect to incomplete address {location!r}")
+    try:
+        return web_address(target)
+    except ValueError as error:
+        raise Unreachable(f"redirect to {location!r}, which {error}") from None
 
 
-def fetch(method: str, url: str, headers: Optional[Dict[str, str]] = None, *,
-          follow: bool = True, read_body: bool = False) -> Answer:
+def walk(
+    url: str,
+    send: Callable[[str], Answer],
+    arrived: Callable[[str], bool] = lambda _target: False,
+) -> tuple[Answer, str | None]:
+    """Follow redirects from url by hand and return the last answer and where it points.
+
+    The server under audit chooses each address, so one that is not on the web is never requested.
+    The walk ends at an answer that is not a redirect (its target is None), at a target for which
+    arrived() is true (it is not requested), or after MAX_HOPS redirects.
+    """
+    for hops in range(MAX_HOPS + 1):
+        answer = send(url)._replace(hops=hops)
+        location = answer.headers.get("Location", "").strip()
+        if answer.status not in REDIRECTS or not location:
+            return answer, None
+        target = resolve_redirect(url, location)
+        if arrived(target):
+            break
+        url = target
+    return answer, target
+
+
+def fetch(
+    method: str,
+    url: str,
+    headers: Mapping[str, str] | None = None,
+    *,
+    follow: bool = True,
+    read_body: bool = False,
+) -> Answer:
     """Send one GET or HEAD and return the answer, following up to MAX_HOPS redirects.
 
-    With follow=False a 3xx is returned as the answer. Raises Unreachable when
-    no answer arrives, the redirects do not end within MAX_HOPS, or a redirect
-    names an address that is not http or https.
+    With follow=False a 3xx is returned as the answer. Raises Unreachable when no answer arrives,
+    the redirects do not end within MAX_HOPS, or one names an address that is not http or https.
     """
     if method not in READ_ONLY:
-        raise ValueError("surface-audit only sends GET and HEAD, not %s" % method)
-    if not is_web_url(url):
-        raise ValueError("surface-audit only requests http and https addresses, not %s" % url)
-    hops = 0
-    while True:
-        answer = _with_retry(method, url, headers or {}, read_body)
-        location = (answer.headers.get("Location") or "").strip()
-        if not follow or answer.status not in REDIRECTS or not location:
-            return answer._replace(hops=hops)
-        if hops == MAX_HOPS:
-            raise Unreachable("more than %d redirects, last at %s" % (MAX_HOPS, url))
-        # A server under audit chooses this address. Non-web, hostless or malformed targets are never requested.
-        url = resolve_redirect(url, location)
-        hops += 1
+        raise ValueError(f"surface-audit only sends GET and HEAD, not {method}")
+    try:
+        url = web_address(url)
+    except ValueError as error:
+        raise ValueError(f"{url!r} {error}") from None
+    send = partial(_request, method, headers or {}, read_body)
+    if not follow:
+        return send(url)
+    answer, target = walk(url, send)
+    if target is not None:
+        raise Unreachable(f"more than {MAX_HOPS} redirects, last at {answer.url}")
+    return answer

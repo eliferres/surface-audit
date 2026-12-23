@@ -50,8 +50,8 @@ Each rule gives one row per page, table, route or file it checks, graded pass, w
 
 | Rule | What it checks | Why |
 |---|---|---|
-| `H1` | `Strict-Transport-Security` with a max-age of at least 15552000 (180 days); below 31536000 (one year) is a warning, missing or shorter is a failure | Without it a browser's first visit can go over plain http, where it can be intercepted. One year is the minimum the browsers' HSTS preload list accepts. |
-| `H2` | A `Content-Security-Policy` header; `'unsafe-inline'` or `'unsafe-eval'` for scripts (in `script-src`, or `default-src` when there is none), or `default-src *`, is a warning | The policy is the browser's second line against injected script. A `Report-Only` policy blocks nothing and does not count. |
+| `H1` | `Strict-Transport-Security` with a max-age of at least 15552000 (180 days); below 31536000 (one year) is a warning. Missing or shorter is a failure, and so is a header that repeats `max-age` or `includeSubDomains`, because browsers ignore it | Without it a browser's first visit can go over plain http, where it can be intercepted. One year is the minimum the browsers' HSTS preload list accepts. |
+| `H2` | A `Content-Security-Policy` header that limits every way for script to run: script elements, event handlers and `eval`. It is a warning when the policy leaves one of them open, allows `'unsafe-inline'`, `'unsafe-eval'` or scripts from any site (`*`, or a bare `https:`, `http:` or `data:`), or has a `default-src` of `*` | The policy is the browser's second line against injected script. A `Report-Only` policy blocks nothing and does not count. |
 | `H3` | `frame-ancestors` in the policy naming `'none'`, `'self'` or specific origins, or, with no `frame-ancestors`, `X-Frame-Options` of `DENY` or `SAMEORIGIN`; `'none'` or an empty list blocks all framing; `*` or a bare scheme such as `https:` fails | Otherwise any site can load the page in a frame and trick a click (clickjacking). |
 | `H4` | `X-Content-Type-Options: nosniff` | Stops a browser from guessing that an uploaded text file is script and running it. |
 | `H5` | A `Referrer-Policy` header; a warning when missing | Decides how much of a URL, tokens in query strings included, other sites receive. |
@@ -63,7 +63,7 @@ Each rule gives one row per page, table, route or file it checks, graded pass, w
 | `S1` | No service-role JWT, Anthropic API key (`sk-ant` prefix), Stripe live secret key (`sk_live_`), AWS access key id (`AKIA`), GitHub token (`ghp_`, `gho_`), PEM private key or Supabase secret key (`sb_secret_`) in any file under `built_dir` | Everything in a built site folder is downloadable. A service-role key in the browser bypasses every table's row security. |
 | `G1` | Git tracks no `.env` or `.env.*` file (`.env.example` and `.env.sample` aside) and no `.pem`, `.key`, `.p12` or `.pfx` file | A committed secret stays in the history after the file is deleted. |
 
-An `error` row means no verdict: the surface did not answer, a file could not be read, or git did not run. Any error row makes the exit code 2, so a site that is down never reads as a pass.
+An `error` row means no verdict: the surface did not answer, a file or folder could not be read, or git did not run. Any error row makes the exit code 2, so a site that is down never reads as a pass.
 
 ## Configuration
 
@@ -91,7 +91,7 @@ The config is one JSON object with a `surfaces` list. Relative folders are read 
 | `name` | Required. The surface's name in every row; unique in the file. |
 | `urls` | Pages to grade with H1 to H6. Each is fetched with GET, following up to five redirects, and the final URL is reported. List every path whose headers matter: a page, an API route, a static file. |
 | `skip` | Header rules (`H1` to `H7`) not to grade on this surface, such as `H2` for an API host that serves no HTML. Skipped rules still get a row that says so. |
-| `http_url` | The plain-http address H7 asks. Defaults to `http://<host>/` for each host in `urls`. |
+| `http_url` | The plain-http address H7 asks, starting with `http://`. Defaults to `http://<host>/` for each host in `urls`. |
 | `postgrest_url` | The project URL of a PostgREST or Supabase database; the tool asks `<postgrest_url>/rest/v1/`. Needs `anon_key`. |
 | `anon_key` | The public key the site's browser code uses: Supabase's anon JWT or its newer `sb_publishable_` key. A key that bypasses row security, a JWT carrying the `service_role` claim or an `sb_secret_` key, is refused before any request. |
 | `tables` | Tables to check in addition to those the OpenAPI description lists, and the whole list when the description is closed. |
@@ -101,6 +101,8 @@ The config is one JSON object with a `surfaces` list. Relative folders are read 
 | `repo_dir` | A git checkout whose tracked files are checked by G1. |
 
 An unknown field is an error, so a typo such as `public_table` stops the run instead of failing a table you meant to allow.
+
+An address is trimmed, spaces and accents in it are escaped, and every row shows the address that was sent. A host name with accents goes in its `xn--` form.
 
 ## Usage
 
@@ -117,7 +119,8 @@ surface-audit --version
 |---|---|
 | 0 | No failures. Warnings may be present. |
 | 1 | One or more failures. |
-| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, reset twice, or not finished within 15 seconds. The 15 seconds cover the whole request, connect to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
+| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, reset twice, or not finished within 15 seconds. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
+| 130 | Stopped with Ctrl-C, with no report. |
 
 Warnings never change the exit code: a warning is a finding you read, not one that fails the build.
 
@@ -138,9 +141,11 @@ In CI, with the config committed beside the site:
 
 **Why `'unsafe-inline'` is a warning.** Frameworks that inline their bootstrap scripts, Next.js among them, need `'unsafe-inline'` in `script-src` unless every page carries a nonce. Failing it would fail nearly every such site and teach people to ignore the exit code. The rest of the policy (`frame-ancestors`, `object-src`, `connect-src`, `base-uri`) still does real work, so a missing policy fails and a loose one warns.
 
-**Read-only by construction.** Every request goes through one function that refuses any verb but GET and HEAD and carries no cookie. A test runs a full audit against a recording server and asserts the verbs it saw. Redirects are followed by hand so each hop is counted: pages follow up to five and report the final URL; H7 asks with HEAD (GET when a server refuses HEAD or answers it malformed, and the row names the verb that decided it) and stops at the first `https://` location without fetching it; R1 follows none, because a 302 to a login page that answers 200 would otherwise read as an open route.
+**Graded as a browser reads it.** A browser obeys every policy a page sends, so a hole in one counts only when no other policy closes it. Within a policy, `script-src-elem` decides for script elements and `script-src-attr` for event handlers, with `script-src` and then `default-src` behind them; `eval` answers to those last two only. A nonce, a hash or `'strict-dynamic'` makes a browser ignore `'unsafe-inline'` in the same list. It reads the first of several `Strict-Transport-Security` headers and ignores the rest, and a repeated `X-Frame-Options` or `nosniff` still protects.
 
-**Secrets by shape, values never shown.** Each file is read in one-megabyte chunks with an 8 KB overlap, and a match that starts in the overlap is left for the next chunk, so a ten-megabyte bundle never sits in memory and a key across a chunk edge is found once. A JWT counts only when its payload's `role` claim is `service_role`; the public anon key is a JWT too and is meant to be there. The configured key is also allow-listed by its SHA-256. A hit is reported as the shape, the file and the byte offset.
+**Read-only by construction.** Every request goes through one function that refuses any verb but GET and HEAD and carries no cookie. The opener behind it speaks http and https and nothing else, so no address can reach a local file. A test runs a full audit against a recording server and asserts the verbs it saw. At most four requests run at once, and the rows always come out in the same order. Redirects are followed by hand so each hop is counted and its address checked first: pages follow up to five and report the final URL; H7 asks with HEAD (GET when a server refuses HEAD or answers it malformed, and the row names the verb that decided it) and stops at the first `https://` location without fetching it; R1 follows none, because a 302 to a login page that answers 200 would otherwise read as an open route.
+
+**Secrets by shape, values never shown.** Each file is read in one-megabyte chunks with an 8 KB overlap, and a match that starts in the overlap is left for the next chunk, so a ten-megabyte bundle never sits in memory and a key across a chunk edge is found once. A JWT counts only when its payload's `role` claim is `service_role`; the public anon key is a JWT too and is meant to be there. The configured key is also allow-listed by its SHA-256. A hit is reported as the shape, the file and the byte offset. A linked folder is read too, once, because its files are served like the others.
 
 ## Limitations
 
@@ -149,7 +154,6 @@ In CI, with the config committed beside the site:
 - **Only the anonymous role is asked.** Whether a signed-in user can read another user's rows is not tested.
 - **No runtime-loaded scripts are seen.** S1 reads the built folder on disk. Scripts a page loads from other hosts, values injected at runtime and environment variables on the server are outside it. A policy set in a `<meta>` tag is not read either, so H2 and H3 can fail a page that sets one there.
 - **A fixed list of secret shapes.** A key in a format not listed above is not found.
-- **`'unsafe-inline'` warns even with a nonce.** Browsers ignore it when the same directive carries a nonce or hash; the tool does not make that exception.
 - **The REST root is assumed at `/rest/v1/`**, as Supabase serves it. A PostgREST server whose root is elsewhere needs a proxy route at that path.
 - **H7 asks the root of each host on port 80**, unless `http_url` names another address.
 
