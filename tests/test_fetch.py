@@ -100,6 +100,7 @@ class TestProxies(unittest.TestCase):
             "http:/me:hunter2@127.0.0.1:1",
             "http://me:hunter2",
             "http://me:1#hunter2@/",
+            "http://me:1@hunter2 /@127.0.0.1:1",
             "http://me:hunter2@127.0.0.1:x",
             "http://me:hunter2@127.0.0.1:99999",
             "me:hunter2",

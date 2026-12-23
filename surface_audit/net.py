@@ -199,7 +199,7 @@ def _checked_proxy(proxy: str) -> str:
     if kind.lower() not in WEB_SCHEMES:
         raise urllib.error.URLError(f"the proxy in the environment is {kind}, not http")
     try:
-        web_address(f"http://{parts['host']}")
+        web_address(f"http://{parts['host']}/")  # the slash keeps a blank at the end in sight
     except ValueError:
         raise malformed from None
     return f"{kind}://{parts['user'] or ''}{parts['host']}"
