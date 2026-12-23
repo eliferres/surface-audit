@@ -50,7 +50,7 @@ Each rule gives one row per page, table, route or file it checks, graded pass, w
 
 | Rule | What it checks | Why |
 |---|---|---|
-| `H1` | `Strict-Transport-Security` with a max-age of at least 15552000 (180 days); below 31536000 (one year) is a warning. Missing or shorter is a failure, and so is a header that repeats a directive, because browsers ignore it | Without it a browser's first visit can go over plain http, where it can be intercepted. One year is the minimum the browsers' HSTS preload list accepts. |
+| `H1` | `Strict-Transport-Security` with a max-age of at least 15552000 (180 days); below 31536000 (one year) is a warning. Missing or shorter is a failure, and so is a header that repeats `max-age` or `includeSubDomains`, because browsers ignore it | Without it a browser's first visit can go over plain http, where it can be intercepted. One year is the minimum the browsers' HSTS preload list accepts. |
 | `H2` | A `Content-Security-Policy` header that limits every way for script to run: script elements, event handlers and `eval`. It is a warning when the policy leaves one of them open, allows `'unsafe-inline'`, `'unsafe-eval'` or scripts from any site (`*`, or a bare `https:`, `http:` or `data:`), or has a `default-src` of `*` | The policy is the browser's second line against injected script. A `Report-Only` policy blocks nothing and does not count. |
 | `H3` | `frame-ancestors` in the policy naming `'none'`, `'self'` or specific origins, or, with no `frame-ancestors`, `X-Frame-Options` of `DENY` or `SAMEORIGIN`; `'none'` or an empty list blocks all framing; `*` or a bare scheme such as `https:` fails | Otherwise any site can load the page in a frame and trick a click (clickjacking). |
 | `H4` | `X-Content-Type-Options: nosniff` | Stops a browser from guessing that an uploaded text file is script and running it. |
@@ -102,7 +102,7 @@ The config is one JSON object with a `surfaces` list. Relative folders are read 
 
 An unknown field is an error, so a typo such as `public_table` stops the run instead of failing a table you meant to allow.
 
-An address is sent as a browser would send it, trimmed and with spaces and accents escaped, and every row shows the one that was sent. A host name with accents goes in its `xn--` form.
+An address is trimmed, spaces and accents in it are escaped, and every row shows the address that was sent. A host name with accents goes in its `xn--` form.
 
 ## Usage
 

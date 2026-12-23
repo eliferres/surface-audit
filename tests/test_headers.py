@@ -122,6 +122,7 @@ class TestH2Csp(unittest.TestCase):
 
     def test_strict_dynamic_makes_browsers_ignore_hosts_and_schemes(self) -> None:
         self.assert_strict("script-src 'nonce-abc' 'strict-dynamic' https: http:")
+        self.assert_strict("script-src 'strict-dynamic' 'unsafe-inline'")
 
     def test_a_nonce_or_a_hash_makes_browsers_ignore_unsafe_inline(self) -> None:
         for source in ("'nonce-R4nd0m+/=='", "'sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob='"):

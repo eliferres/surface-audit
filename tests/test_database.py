@@ -123,14 +123,15 @@ class TestTables(DatabaseCase):
         photo = b'[{"id": 1, "photo": "' + b"x" * MAX_BODY + b'"}]'
         rows = self.ask(
             {
-                ROOT: openapi("albums", "orders"),
+                ROOT: openapi("albums", "orders", "pages"),
                 table("albums"): (200, JSON, photo),
                 table("orders"): (206, JSON, b'[{"id": 1}]'),
+                table("pages"): (200, {}, b"<html>" + b"x" * MAX_BODY),
             }
         )
         self.assertEqual(
             [(row.result, row.answer) for row in rows[1:]],
-            [("fail", "200, 1 row"), ("fail", "206, 1 row")],
+            [("fail", "200, 1 row"), ("fail", "206, 1 row"), ("warn", "200")],
         )
 
     def test_any_name_the_service_gives_can_be_asked(self) -> None:

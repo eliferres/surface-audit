@@ -183,6 +183,7 @@ def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
     """
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.ProxyHandler())
+    opener.add_handler(urllib.request.UnknownHandler())  # refuses a proxy of another kind by name
     opener.add_handler(_WebHandler(deadline))
     return opener
 
@@ -216,8 +217,8 @@ def _within_deadline(work: Callable[[_Deadline], T]) -> T:
 
 def _root_cause(error: Exception) -> Exception:
     """Take off the wrapper urllib puts around a network failure."""
-    reason = error.reason if isinstance(error, urllib.error.URLError) else None
-    return reason if isinstance(reason, Exception) else error
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return reason if isinstance(reason, Exception) else OSError(reason)
 
 
 def _describe(cause: Exception) -> str:
@@ -270,7 +271,7 @@ def web_address(text: str) -> str:
     """
     text = text.strip()
     if not text.isprintable():
-        raise ValueError("holds a line break or another character no address has")
+        raise ValueError("holds a line break or another character that does not print")
     url = quote(text, safe=string.punctuation)
     if not is_web_url(url):
         raise ValueError("is not an http or https URL")

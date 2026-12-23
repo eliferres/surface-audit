@@ -142,7 +142,8 @@ class TestChunks(FolderCase):
         with mock.patch.object(files, "CHUNK", 64), mock.patch.object(files, "OVERLAP", 40):
             for start in range(130):
                 with self.subTest(start=start):
-                    self.assertEqual(scan_file(self.put("a", f"{'.' * start}Z{key}."), set()), [])
+                    word = f"{'.' * start}Z{key}{'.' * 100}"
+                    self.assertEqual(scan_file(self.put("a", word), set()), [])
                     found = scan_file(self.put("a", f"{'.' * start}{key}."), set())
                     self.assertEqual(found, [(start, "AWS access key id")])
 

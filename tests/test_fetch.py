@@ -52,6 +52,23 @@ class TestVerbs(unittest.TestCase):
                 self.assertEqual(fetch("GET", page).status, 200)
         self.assertEqual([request.path for request in proxy.requests], [page])
 
+    def test_a_proxy_that_does_not_speak_http_is_named_and_not_asked(self) -> None:
+        with FakeServer({}) as proxy:
+            variables = {"http_proxy": proxy.url("").replace("http:", "socks5h:"), "no_proxy": ""}
+            with (
+                mock.patch.dict(os.environ, variables),
+                self.assertRaisesRegex(Unreachable, "^unknown url type: socks5h$"),
+            ):
+                fetch("GET", "http://a.example.com/")
+        self.assertEqual(proxy.requests, [])
+
+    def test_no_more_of_a_body_is_read_than_the_limit(self) -> None:
+        with (
+            FakeServer({"/": (200, {}, b"x" * 100)}) as server,
+            mock.patch.object(net, "MAX_BODY", 10),
+        ):
+            self.assertEqual(fetch("GET", server.url(), read_body=True).body, b"x" * 10)
+
 
 class TestAddresses(unittest.TestCase):
     def test_only_http_and_https_addresses_are_requested(self) -> None:
@@ -69,8 +86,8 @@ class TestAddresses(unittest.TestCase):
     def test_the_opener_itself_cannot_read_a_local_file(self) -> None:
         with tempfile.NamedTemporaryFile() as local:
             for url in (f"file://{local.name}", "ftp://127.0.0.1/x", "data:text/plain,x"):
-                with self.subTest(url=url):
-                    self.assertIsNone(net._opener(net._Deadline()).open(url))
+                with self.subTest(url=url), self.assertRaisesRegex(OSError, "unknown url type"):
+                    net._opener(net._Deadline()).open(url)
 
     def test_an_address_is_trimmed_and_escaped_as_a_browser_does(self) -> None:
         with FakeServer({"/caf%C3%A9%20menu": (200, {}, b"")}) as server:
@@ -107,6 +124,7 @@ class TestAddresses(unittest.TestCase):
             "a" * 63 + ".example.com:8443",
             "127.0.0.1",
             "[::1]:8080",
+            "%61.example.com",
         ):
             with self.subTest(host=host):
                 self.assertEqual(web_address(f"https://{host}/"), f"https://{host}/")
@@ -313,6 +331,7 @@ class TestInParallel(unittest.TestCase):
                 running += 1
                 most = max(most, running)
             together.wait()
+            time.sleep(0.02)  # so that a fifth would be seen
             with lock:
                 running -= 1
             return number
