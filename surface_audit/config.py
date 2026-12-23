@@ -1,13 +1,14 @@
 """Reading and checking surfaces.json before a single request is sent."""
+
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import os
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
+from .keys import bypass_reason
+from .net import is_web_url
 from .rules import HEADER_RULES
 
 
@@ -16,127 +17,152 @@ class ConfigError(Exception):
 
 
 class Surface(NamedTuple):
+    """One surface to audit. The README's config table documents each field."""
+
     name: str
-    urls: List[str]
-    skip: List[str]
-    http_url: Optional[str]
-    postgrest_url: Optional[str]
-    anon_key: Optional[str]
-    tables: List[str]
-    public_tables: List[str]
-    must_refuse: List[str]
-    built_dir: Optional[str]   # resolved against the config file's folder
-    repo_dir: Optional[str]
+    urls: list[str]
+    skip: list[str]
+    http_url: str | None
+    postgrest_url: str | None
+    anon_key: str | None
+    tables: list[str]
+    public_tables: list[str]
+    must_refuse: list[str]
+    built_dir: str | None  # resolved against the config file's folder
+    repo_dir: str | None
 
 
+FIELDS = Surface._fields
 LIST_FIELDS = ("urls", "skip", "tables", "public_tables", "must_refuse")
 TEXT_FIELDS = ("http_url", "postgrest_url", "anon_key", "built_dir", "repo_dir")
-FIELDS = ("name",) + LIST_FIELDS + TEXT_FIELDS
 CHECK_FIELDS = ("urls", "postgrest_url", "must_refuse", "built_dir", "repo_dir")
 
-
-def jwt_claims(token: str) -> Optional[Dict[str, Any]]:
-    """The payload of a JSON Web Token, or None when the text is not one. The signature is not checked."""
-    parts = token.split(".")
-    if len(parts) != 3:
-        return None
-    try:
-        payload = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
-        claims = json.loads(payload)
-    except (binascii.Error, ValueError):
-        return None
-    return claims if isinstance(claims, dict) else None
+RawSurface = dict[str, Any]
 
 
-def _is_web_url(value: str) -> bool:
-    parts = urlsplit(value)
-    return parts.scheme in ("http", "https") and bool(parts.netloc)
+def _is_text(value: object) -> bool:
+    return isinstance(value, str) and value != ""
 
 
-def _surface(raw: Any, index: int, base: str) -> Surface:
-    if not isinstance(raw, dict):
-        raise ConfigError("surface %d is not an object" % index)
-    name = raw.get("name")
-    if not isinstance(name, str) or not name.strip():
-        raise ConfigError("surface %d has no name" % index)
-    where = "surface %r" % name
+def _check_shape(raw: RawSurface) -> None:
     unknown = sorted(set(raw) - set(FIELDS))
     if unknown:
-        raise ConfigError("%s: unknown field %r (known: %s)" % (where, unknown[0], ", ".join(FIELDS)))
+        raise ConfigError(f"unknown field {unknown[0]!r} (known: {', '.join(FIELDS)})")
     for field in LIST_FIELDS:
         value = raw.get(field, [])
-        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-            raise ConfigError("%s: %s must be a list of strings" % (where, field))
+        if not isinstance(value, list) or not all(map(_is_text, value)):
+            raise ConfigError(f"{field} must be a list of strings")
     for field in TEXT_FIELDS:
-        if field in raw and (not isinstance(raw[field], str) or not raw[field]):
-            raise ConfigError("%s: %s must be a non-empty string" % (where, field))
+        if field in raw and not _is_text(raw[field]):
+            raise ConfigError(f"{field} must be a non-empty string")
+
+
+def _check_scope(raw: RawSurface) -> None:
     if not any(raw.get(field) for field in CHECK_FIELDS):
-        raise ConfigError("%s: nothing to check (give at least one of %s)" % (where, ", ".join(CHECK_FIELDS)))
+        raise ConfigError(f"nothing to check (give at least one of {', '.join(CHECK_FIELDS)})")
+    for rule in raw.get("skip", []):
+        if rule not in HEADER_RULES:
+            known = ", ".join(HEADER_RULES)
+            raise ConfigError(f"skip names {rule!r}; only the header rules {known} can be skipped")
+
+
+def _check_urls(raw: RawSurface) -> None:
     for field in ("urls", "must_refuse"):
         for url in raw.get(field, []):
-            if not _is_web_url(url):
-                raise ConfigError("%s: %s entry is not an http or https URL: %s" % (where, field, url))
+            if not is_web_url(url):
+                raise ConfigError(f"{field} entry is not an http or https URL: {url}")
     for field in ("http_url", "postgrest_url"):
-        if field in raw and not _is_web_url(raw[field]):
-            raise ConfigError("%s: %s is not an http or https URL: %s" % (where, field, raw[field]))
-    bad_skip = [r for r in raw.get("skip", []) if r not in HEADER_RULES]
-    if bad_skip:
-        raise ConfigError("%s: skip names %r; only the header rules %s can be skipped"
-                          % (where, bad_skip[0], ", ".join(HEADER_RULES)))
+        if field in raw and not is_web_url(raw[field]):
+            raise ConfigError(f"{field} is not an http or https URL: {raw[field]}")
+    if "http_url" in raw and urlsplit(raw["http_url"]).scheme != "http":
+        raise ConfigError(f"http_url must start with http://, the door H7 asks: {raw['http_url']}")
+
+
+def _check_database(raw: RawSurface) -> None:
     if ("postgrest_url" in raw) != ("anon_key" in raw):
-        raise ConfigError("%s: postgrest_url and anon_key go together" % where)
+        raise ConfigError("postgrest_url and anon_key go together")
     if ("tables" in raw or "public_tables" in raw) and "postgrest_url" not in raw:
-        raise ConfigError("%s: tables and public_tables need a postgrest_url" % where)
-    if "anon_key" in raw:
-        # A key that bypasses row security would turn the audit into a reader of private data. Supabase has
-        # two formats: the older JWT keys carry a role claim, the newer ones a sb_secret_ or sb_publishable_ prefix.
-        claims = jwt_claims(raw["anon_key"])
-        if claims and claims.get("role") == "service_role":
-            secret = "carries the service_role claim"
-        elif raw["anon_key"].startswith("sb_secret_"):
-            secret = "is a Supabase secret key (sb_secret_)"
-        else:
-            secret = ""
-        if secret:
-            raise ConfigError("%s: anon_key %s; give the public anon or publishable key, "
-                              "never a key that bypasses row security" % (where, secret))
-    paths = {}
-    for field in ("built_dir", "repo_dir"):
-        if field in raw:
-            path = os.path.normpath(os.path.join(base, raw[field]))
-            if not os.path.isdir(path):
-                raise ConfigError("%s: %s is not a folder: %s" % (where, field, path))
-            paths[field] = path
+        raise ConfigError("tables and public_tables need a postgrest_url")
+    key = raw.get("anon_key", "")
+    if not (key.isascii() and key.isprintable()):
+        raise ConfigError("anon_key holds a line break or another character no key has")
+    # A key that bypasses row security would turn the audit into a reader of private data.
+    reason = bypass_reason(key)
+    if reason:
+        raise ConfigError(
+            f"anon_key {reason}; give the public anon or publishable key, "
+            "never a key that bypasses row security"
+        )
+
+
+def _folder(raw: RawSurface, field: str, base: str) -> str | None:
+    """Return a folder field resolved against the config's own folder, or None when it is unset."""
+    if field not in raw:
+        return None
+    path = os.path.normpath(os.path.join(base, raw[field]))
+    if not os.path.isdir(path):
+        raise ConfigError(f"{field} is not a folder: {path}")
+    return path
+
+
+def _surface(raw: RawSurface, base: str) -> Surface:
+    """Check one surface in full and return it; the caller adds its name to any error."""
+    for check in (_check_shape, _check_scope, _check_urls, _check_database):
+        check(raw)
     return Surface(
-        name=name, urls=raw.get("urls", []), skip=raw.get("skip", []), http_url=raw.get("http_url"),
-        postgrest_url=raw.get("postgrest_url"), anon_key=raw.get("anon_key"), tables=raw.get("tables", []),
-        public_tables=raw.get("public_tables", []), must_refuse=raw.get("must_refuse", []),
-        built_dir=paths.get("built_dir"), repo_dir=paths.get("repo_dir"),
+        name=raw["name"],
+        urls=raw.get("urls", []),
+        skip=raw.get("skip", []),
+        http_url=raw.get("http_url"),
+        postgrest_url=raw.get("postgrest_url"),
+        anon_key=raw.get("anon_key"),
+        tables=raw.get("tables", []),
+        public_tables=raw.get("public_tables", []),
+        must_refuse=raw.get("must_refuse", []),
+        built_dir=_folder(raw, "built_dir", base),
+        repo_dir=_folder(raw, "repo_dir", base),
     )
 
 
-def load(path: str) -> List[Surface]:
-    """Every surface in the config, checked in full; any problem raises ConfigError naming it."""
+def _named_surface(raw: object, index: int, base: str) -> Surface:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"surface {index} is not an object")
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ConfigError(f"surface {index} has no name")
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        return _surface(raw, base)
+    except ConfigError as error:
+        raise ConfigError(f"surface {name!r}: {error}") from None
+
+
+def _raw_surfaces(path: str) -> list[object]:
+    """Read the file and return its list of surfaces, not yet checked."""
+    try:
+        with open(path, "rb") as file:
+            text = file.read()
     except OSError as error:
-        raise ConfigError("cannot read %s: %s" % (path, error.strerror or error)) from None
+        raise ConfigError(f"cannot read {path}: {error.strerror or error}") from None
     if not text.strip():
-        raise ConfigError("%s is empty" % path)
+        raise ConfigError(f"{path} is empty")
     try:
         data = json.loads(text)
-    except ValueError as error:
-        raise ConfigError("%s is not valid JSON: %s" % (path, error)) from None
+    except ValueError as error:  # text that is not UTF-8 included
+        raise ConfigError(f"{path} is not valid JSON: {error}") from None
     if not isinstance(data, dict) or set(data) != {"surfaces"}:
-        raise ConfigError('%s must be an object with one field, "surfaces"' % path)
-    raw = data["surfaces"]
-    if not isinstance(raw, list) or not raw:
-        raise ConfigError("%s lists no surfaces" % path)
+        raise ConfigError(f'{path} must be an object with one field, "surfaces"')
+    surfaces = data["surfaces"]
+    if not isinstance(surfaces, list) or not surfaces:
+        raise ConfigError(f"{path} lists no surfaces")
+    return surfaces
+
+
+def load(path: str) -> list[Surface]:
+    """Return every surface in the config, checked in full; any problem raises ConfigError."""
     base = os.path.dirname(path)
-    surfaces = [_surface(item, n, base) for n, item in enumerate(raw, 1)]
-    names = [s.name for s in surfaces]
-    duplicate = next((n for n in names if names.count(n) > 1), None)
-    if duplicate:
-        raise ConfigError("surface name %r is used twice" % duplicate)
+    surfaces = [_named_surface(raw, n, base) for n, raw in enumerate(_raw_surfaces(path), 1)]
+    names = [surface.name for surface in surfaces]
+    repeated = next((name for name in names if names.count(name) > 1), None)
+    if repeated is not None:
+        raise ConfigError(f"surface name {repeated!r} is used twice")
     return surfaces

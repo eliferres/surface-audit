@@ -4,8 +4,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Pages, tables and data routes are asked up to four at a time. The rows keep their order.
+- Type hints ship with the package (`py.typed`).
+
+### Changed
+
+- H2 warns about a policy that does not limit scripts: one with no `script-src` or `default-src`, or one that allows scripts from any site (`*`, `https:`, `http:` or `data:`). Such a policy used to pass.
+- `http_url` must start with `http://`. An `https://` address there tested the wrong door and could pass H7.
+- The scan for secrets is over ten times faster on large files.
+
 ### Fixed
 
+- Headers are graded as a browser reads them. Several policies are read together, the first of several `Strict-Transport-Security` headers decides, and a repeated `X-Frame-Options` or `nosniff` no longer fails.
+- A folder under `built_dir` that cannot be opened is an error. Before, it was skipped and the scan passed.
+- G1 reads the repository in `repo_dir` even when the tool runs inside another repository's git hook.
+- A key-like string inside a longer word is no longer reported when the word falls on a chunk edge.
+- A URL or a redirect holding a space or a non-ASCII character is escaped and requested, and a host name that cannot exist is an error row. Before, each of these stopped the run.
+- A malformed URL, a key pasted with a line break and a config that is not UTF-8 are reported as configuration errors.
+- The 15-second limit covers the name lookup and every address of a host.
+- A connection the server drops before it answers is retried once, however it was dropped.
+- Control characters in a header are escaped in the console and the report.
 - A redirect to an address that is not http or https (for example `file:` or `ftp:`) is now refused and reported as unreachable. Before, a server under audit could redirect the tool to a local file, and the tool read it.
 
 ## [0.1.0] - 2026-10-12

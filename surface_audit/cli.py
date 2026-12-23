@@ -1,72 +1,96 @@
 """The command line: read the config, run every rule on every surface, write the report, exit."""
+
 from __future__ import annotations
 
 import argparse
 import sys
 import time
-from typing import List, Optional
+from collections.abc import Sequence
+from functools import partial
+from itertools import chain
+from typing import NoReturn
 
-from . import __version__
 from .config import ConfigError, Surface, load
 from .database import database_rows
 from .files import secret_rows, tracked_rows
+from .net import in_parallel
 from .report import exit_code, render_json, render_markdown, render_text, write_report
 from .rules import Row
+from .version import __version__
 from .web import http_urls, page_rows, redirect_row, refusal_row
 
 
-def audit(surface: Surface) -> List[Row]:
-    """Every rule that the surface's config gives something to check, in rule order."""
-    rows: List[Row] = []
-    for url in surface.urls:
-        rows += page_rows(surface, url)
-    if surface.urls or surface.http_url:
-        rows += [redirect_row(surface, url) for url in http_urls(surface)]
-    if surface.postgrest_url:
-        rows += database_rows(surface)
-    rows += [refusal_row(surface, url) for url in surface.must_refuse]
-    if surface.built_dir:
-        rows += secret_rows(surface)
-    if surface.repo_dir:
-        rows += tracked_rows(surface)
-    return rows
+class ReportError(Exception):
+    """The report could not be written: exit 2."""
+
+
+def audit(surface: Surface) -> list[Row]:
+    """Run every rule that the surface's config gives something to check, in rule order."""
+    return [
+        *chain.from_iterable(in_parallel(partial(page_rows, surface), surface.urls)),
+        *in_parallel(partial(redirect_row, surface), http_urls(surface)),
+        *database_rows(surface),
+        *in_parallel(partial(refusal_row, surface), surface.must_refuse),
+        *secret_rows(surface),
+        *tracked_rows(surface),
+    ]
 
 
 class _Parser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:   # one line on stderr, exit 2
-        self.exit(2, "%s: %s (see --help)\n" % (self.prog, message))
+    def error(self, message: str) -> NoReturn:
+        """Report bad usage in one line on stderr and exit 2."""
+        self.exit(2, f"{self.prog}: {message} (see --help)\n")
 
 
-def parse_args(argv: List[str]) -> argparse.Namespace:
-    parser = _Parser(prog="surface-audit",
-                     description="Read-only security checks of the public surfaces you run.")
-    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
-    commands = parser.add_subparsers(dest="command", metavar="run", parser_class=_Parser)
-    commands.required = True
-    run = commands.add_parser("run", help="audit every surface in a config file and write a dated report")
+def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    """Read the command line; None means the arguments of this process."""
+    description = "Read-only security checks of the public surfaces you run."
+    parser = _Parser(prog="surface-audit", description=description)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    commands = parser.add_subparsers(
+        dest="command", metavar="run", required=True, parser_class=_Parser
+    )
+    run = commands.add_parser(
+        "run", help="audit every surface in a config file and write a dated report"
+    )
     run.add_argument("config", help="the surfaces.json file")
-    run.add_argument("--json", action="store_true", help="print every row as JSON instead of the summary lines")
-    run.add_argument("--out", default="reports", metavar="DIR",
-                     help="folder for the dated report (default: reports, in the current directory)")
+    run.add_argument(
+        "--json", action="store_true", help="print every row as JSON instead of the summary lines"
+    )
+    run.add_argument(
+        "--out",
+        default="reports",
+        metavar="DIR",
+        help="folder for the dated report (default: reports, in the current directory)",
+    )
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+def _run(config: str, out: str) -> tuple[list[Row], str]:
+    """Audit every surface in the config and return the rows and the path of the report."""
+    surfaces = load(config)  # every config problem, a service-role key included, stops here
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rows = [row for surface in surfaces for row in audit(surface)]
     try:
-        surfaces = load(args.config)   # every config problem, a service-role key included, stops here
-        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        rows = [row for surface in surfaces for row in audit(surface)]
-        path = write_report(args.out, render_markdown(rows, args.config, started))
-    except ConfigError as error:
-        print("surface-audit: %s" % error, file=sys.stderr)
-        sys.exit(2)
+        return rows, write_report(out, render_markdown(rows, config, started))
     except OSError as error:
-        print("surface-audit: cannot write the report in %s: %s" % (args.out, error.strerror or error),
-              file=sys.stderr)
-        sys.exit(2)
-    except Exception as error:   # a bug must still end in one line and exit 2, never a traceback
-        print("surface-audit: internal error: %s: %s" % (type(error).__name__, error), file=sys.stderr)
-        sys.exit(2)
+        reason = error.strerror or error
+        raise ReportError(f"cannot write the report in {out}: {reason}") from error
+
+
+def _stop(message: str) -> NoReturn:
+    print(f"surface-audit: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def main(argv: Sequence[str] | None = None) -> NoReturn:
+    """Run the command line, then exit 0 (clean), 1 (findings) or 2 (no verdict)."""
+    args = parse_args(argv)
+    try:
+        rows, path = _run(args.config, args.out)
+    except (ConfigError, ReportError) as error:
+        _stop(str(error))
+    except Exception as error:  # a bug must still end in one line and exit 2, never a traceback
+        _stop(f"internal error: {type(error).__name__}: {error}")
     print(render_json(rows, path) if args.json else render_text(rows, path))
     sys.exit(exit_code(rows))
