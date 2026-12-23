@@ -34,6 +34,9 @@ class TestH1Hsts(unittest.TestCase):
             ("includeSubDomains ; max-age = 63072000", "pass", "max-age 63072000"),
             ("x-max-age=63072000", "fail", "no readable max-age"),
             ("max-age=63072000, max-age=0", "fail", "no readable max-age"),
+            ("max-age=", "fail", "no readable max-age"),
+            ("max-age=00000000000000000000", "fail", "max-age 0 is below 15552000"),
+            ("max-age=" + "9" * 5000, "pass", "max-age 9999999999999999999"),
         ]
         for value, result, why in cases:
             with self.subTest(value=value):
@@ -49,6 +52,17 @@ class TestH1Hsts(unittest.TestCase):
     def test_the_answer_shows_the_value(self) -> None:
         verdict = h1_hsts(headers((HSTS, "max-age=63072000")))
         self.assertEqual(verdict.answer, "strict-transport-security: max-age=63072000")
+
+    def test_a_header_that_repeats_a_directive_is_ignored_as_it_is_in_a_browser(self) -> None:
+        for repeated, value in (
+            ("max-age", "max-age=31536000; max-age=0"),
+            ("max-age", "max-age=31536000; Max-Age=31536000"),
+            ("includeSubDomains", "max-age=31536000; includeSubDomains; includesubdomains"),
+        ):
+            with self.subTest(value=value):
+                verdict = h1_hsts(headers((HSTS, value)))
+                why = f"browsers ignore an HSTS header that repeats {repeated}"
+                self.assertEqual((verdict.result, verdict.detail), ("fail", why))
 
     def test_the_first_of_two_headers_decides_as_it_does_in_a_browser(self) -> None:
         off, on = (HSTS, "max-age=0"), (HSTS, "max-age=31536000")
@@ -108,6 +122,43 @@ class TestH2Csp(unittest.TestCase):
 
     def test_strict_dynamic_makes_browsers_ignore_hosts_and_schemes(self) -> None:
         self.assert_strict("script-src 'nonce-abc' 'strict-dynamic' https: http:")
+
+    def test_a_nonce_or_a_hash_makes_browsers_ignore_unsafe_inline(self) -> None:
+        for source in ("'nonce-R4nd0m+/=='", "'sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob='"):
+            self.assert_strict(f"script-src 'self' 'unsafe-inline' {source}")
+        for source in ("'nonce-'", "'nonce-{{ nonce }}'", "nonce-abc", "'sha1-abc'"):
+            self.assert_weak(
+                "the policy allows 'unsafe-inline'", f"script-src 'self' 'unsafe-inline' {source}"
+            )
+
+    def test_script_src_elem_stands_before_script_src_for_a_script_element(self) -> None:
+        self.assert_weak(
+            "the policy allows script-src-elem *", "script-src 'self'; script-src-elem *"
+        )
+        self.assert_weak(
+            "the policy allows 'unsafe-inline'",
+            "script-src 'self'; script-src-elem 'self' 'unsafe-inline'",
+        )
+        self.assert_strict("script-src 'self' https:; script-src-elem 'self'")
+
+    def test_script_src_attr_stands_before_script_src_for_an_event_handler(self) -> None:
+        self.assert_weak(
+            "the policy allows 'unsafe-inline'",
+            "script-src 'self'; script-src-attr 'unsafe-inline'",
+        )
+        self.assert_strict(
+            "script-src 'unsafe-inline'; script-src-elem 'self'; script-src-attr 'none'"
+        )
+
+    def test_a_way_for_script_to_run_that_no_policy_limits_warns(self) -> None:
+        missing = "no script-src or default-src, so"
+        self.assert_weak(
+            f"{missing} an injected event handler is not stopped", "script-src-elem 'self'"
+        )
+        self.assert_weak(
+            f"{missing} eval is not stopped", "script-src-elem 'self'; script-src-attr 'none'"
+        )
+        self.assert_strict("script-src-elem 'self'; script-src-attr 'none'", "script-src 'self'")
 
     def test_a_policy_silent_on_scripts_warns(self) -> None:
         why = "no script-src or default-src, so injected script is not stopped"

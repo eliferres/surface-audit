@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from collections.abc import Callable
 from email.message import Message
+from itertools import chain
 from typing import NamedTuple
 
 from .rules import FAIL, PASS, WARN, Verdict
@@ -14,12 +17,14 @@ HSTS_GOOD = 31_536_000  # one year: the HSTS preload list's minimum
 HSTS = "Strict-Transport-Security"
 CSP = "Content-Security-Policy"
 
-_MAX_AGE = re.compile(r'(?:^|;)\s*max-age\s*=\s*"?(\d+)"?\s*(?:;|$)', re.IGNORECASE)
+_SECONDS = re.compile(r'"?0*([0-9]+)"?')
 
 # A frame-ancestors source that matches any site: *, a bare scheme such as https:, a wildcard host.
 _ANY_FRAMER = re.compile(r"\*|[a-z][a-z0-9+.-]*:|([a-z][a-z0-9+.-]*://)?\*(:[0-9*]+)?(/.*)?")
 # The same for script sources, where data: carries a script of its own and blob: names no site.
 _ANY_SCRIPT = re.compile(r"\*|https?:|data:|(https?://)?\*(:[0-9*]+)?(/.*)?")
+# Any one of these makes browsers ignore 'unsafe-inline' in the same list.
+_NOT_INLINE = re.compile(r"'strict-dynamic'|'(nonce|sha256|sha384|sha512)-[a-z0-9+/_-]+={0,2}'")
 
 
 class Directive(NamedTuple):
@@ -44,16 +49,29 @@ def header_line(name: str, value: str | None) -> str:
     return f"no {name.lower()} header" if value is None else f"{name.lower()}: {value}"
 
 
+def _hsts_directives(header: str) -> dict[str, list[str]]:
+    """Return every value given to each directive, whose name is in lower case."""
+    values = defaultdict(list)
+    for directive in header.split(";"):
+        name, _, value = directive.partition("=")
+        values[name.strip().lower()].append(value.strip())
+    return values
+
+
 def h1_hsts(headers: Message) -> Verdict:
     """H1: browsers are told to use https only, for long enough to matter."""
     line = header_line(HSTS, _joined(headers, HSTS))
     values = headers.get_all(HSTS)
     if not values:
         return Verdict(FAIL, line, "no HSTS header, so a browser may still try plain http first")
-    match = _MAX_AGE.search(values[0])  # browsers read the first of several and ignore the rest
-    if not match:
+    directives = _hsts_directives(values[0])  # browsers read the first header and no other
+    for name in ("max-age", "includeSubDomains"):
+        if len(directives[name.lower()]) > 1:
+            return Verdict(FAIL, line, f"browsers ignore an HSTS header that repeats {name}")
+    seconds = _SECONDS.fullmatch("".join(directives["max-age"]))
+    if not seconds:
         return Verdict(FAIL, line, "HSTS header has no readable max-age")
-    age = int(match.group(1))
+    age = int(seconds[1][:19])  # of a longer number, which browsers cut to their own limit
     if age < HSTS_MIN:
         return Verdict(FAIL, line, f"max-age {age} is below {HSTS_MIN} (180 days)")
     if age < HSTS_GOOD:
@@ -82,7 +100,7 @@ def _directives(headers: Message, *names: str) -> list[Directive]:
     return chosen
 
 
-def _any_script(directive: Directive) -> list[str]:
+def _any_site(directive: Directive) -> list[str]:
     """List the sources that let any site supply a script."""
     if "'strict-dynamic'" in directive.sources:  # browsers then ignore every host and scheme
         return []
@@ -93,15 +111,48 @@ def _any_script(directive: Directive) -> list[str]:
     ]
 
 
-def _script_weaknesses(scripts: list[Directive], defaults: list[Directive]) -> list[str]:
-    """List what every policy allows: a browser obeys them all, so one strict policy is enough."""
-    unsafe = ("'unsafe-eval'", "'unsafe-inline'")
-    weak = {word for word in unsafe if all(word in directive.sources for directive in scripts)}
-    opened = [_any_script(directive) for directive in scripts]
-    if all(opened):
-        weak.update(*opened)
-    if defaults and all("*" in directive.sources for directive in defaults):
-        weak.add("default-src *")
+def _inline(directive: Directive) -> list[str]:
+    """Return 'unsafe-inline' if browsers obey it here."""
+    ignored = any(map(_NOT_INLINE.fullmatch, directive.sources))
+    return [] if ignored else [word for word in directive.sources if word == "'unsafe-inline'"]
+
+
+def _eval(directive: Directive) -> list[str]:
+    return [word for word in directive.sources if word == "'unsafe-eval'"]
+
+
+def _any_default(directive: Directive) -> list[str]:
+    return ["default-src *"] if "*" in directive.sources else []
+
+
+class _Way(NamedTuple):
+    """One way for script to run. Of the directives that limit it, a policy's first one decides."""
+
+    what: str
+    directives: tuple[str, ...]
+    holes: tuple[Callable[[Directive], list[str]], ...]  # each lists what a directive lets through
+
+
+_WAYS = (
+    _Way("injected script", ("script-src-elem", "script-src", "default-src"), (_any_site, _inline)),
+    _Way("an injected event handler", ("script-src-attr", "script-src", "default-src"), (_inline,)),
+    _Way("eval", ("script-src", "default-src"), (_eval,)),
+)
+
+
+def _in_every(directives: list[Directive], holes: Callable[[Directive], list[str]]) -> list[str]:
+    """List the holes, or none when one policy has none: a browser obeys every policy."""
+    found = [holes(directive) for directive in directives]
+    return list(chain.from_iterable(found)) if all(found) else []
+
+
+def _script_weaknesses(headers: Message) -> list[str]:
+    """List what the policies let through, in all the ways for script to run."""
+    weak = set(_in_every(_directives(headers, "default-src"), _any_default))
+    for way in _WAYS:
+        limits = _directives(headers, *way.directives)
+        for holes in way.holes:
+            weak.update(_in_every(limits, holes))
     return sorted(weak)
 
 
@@ -113,12 +164,11 @@ def h2_csp(headers: Message) -> Verdict:
         return Verdict(FAIL, line, f"only {CSP}-Report-Only is set, which blocks nothing")
     if value is None:
         return Verdict(FAIL, line, f"no {CSP} header")
-    scripts = _directives(headers, "script-src", "default-src")
-    if not scripts:
-        return Verdict(
-            WARN, line, "no script-src or default-src, so injected script is not stopped"
-        )
-    weak = _script_weaknesses(scripts, _directives(headers, "default-src"))
+    for way in _WAYS:
+        if not _directives(headers, *way.directives):
+            why = f"no script-src or default-src, so {way.what} is not stopped"
+            return Verdict(WARN, line, why)
+    weak = _script_weaknesses(headers)
     if weak:
         return Verdict(WARN, line, f"the policy allows {' and '.join(weak)}")
     return Verdict(PASS, line, "a policy is set and scripts are not opened up")
