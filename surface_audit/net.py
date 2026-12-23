@@ -209,8 +209,12 @@ class _Proxies(urllib.request.ProxyHandler):
     """The proxies that the environment names, each checked before it is used."""
 
     def proxy_open(self, req: urllib.request.Request, proxy: str, scheme: str) -> Any:
-        """Point the request at its proxy, unless no_proxy names the host."""
-        if urllib.request.proxy_bypass(req.host or ""):
+        """Point the request at its proxy, unless it has one or no_proxy names the host.
+
+        An http request comes back here when its proxy speaks https. Pointed at a proxy once more,
+        it would send the login in the clear.
+        """
+        if req.has_proxy() or urllib.request.proxy_bypass(req.host or ""):
             return None
         return super().proxy_open(req, _checked_proxy(proxy), scheme)
 

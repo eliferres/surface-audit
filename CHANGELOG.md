@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file. The format is b
 - A connection the server drops before it answers is retried once, however it was dropped.
 - A database answer that stops before its announced end is an error. An open table whose rows were cut off was a warning, and the run could pass.
 - A malformed proxy address in the environment is an error that does not show the address. Before, its password could end up in the report. A proxy that does not speak http, such as SOCKS, is named as the reason.
+- An `http://` page is asked over TLS when its proxy is an `https://` one. With `https_proxy` set as well, the proxy's login went out in the clear, and the page was never reached.
 - A row shows the address that was sent. A `#` and what follows it are never sent, so they are no longer shown.
 - Control characters in a header are escaped in the console and the report. The report puts a value in a code span where GitHub's Markdown would show something else, such as a picture, a tag or a mention.
 - A surface name that the terminal cannot show is printed as escapes. Before, it ended the run in a traceback.

@@ -65,8 +65,8 @@ class TestVerbs(unittest.TestCase):
 
 
 class TestProxies(unittest.TestCase):
-    def through(self, proxy: str, page: str) -> int:
-        variables = {"http_proxy": proxy, "https_proxy": proxy, "no_proxy": "127.0.0.1"}
+    def through(self, proxy: str, page: str, no_proxy: str = "127.0.0.1") -> int:
+        variables = {"http_proxy": proxy, "https_proxy": proxy, "no_proxy": no_proxy}
         with mock.patch.dict(os.environ, variables):
             return fetch("GET", page).status
 
@@ -84,6 +84,12 @@ class TestProxies(unittest.TestCase):
     def test_a_host_that_no_proxy_names_is_asked_itself(self) -> None:
         with FakeServer({"/": (200, {}, b"")}) as server:
             self.assertEqual(self.through("not a proxy", server.url()), 200)
+
+    def test_a_proxy_that_speaks_https_gets_nothing_in_the_clear(self) -> None:
+        with FakeServer({}) as proxy, self.assertRaisesRegex(Unreachable, "SSL"):
+            address = proxy.url("").replace("http://", "https://me:hunter2@")
+            self.through(address, "http://a.example.com/", no_proxy="")
+        self.assertEqual(proxy.requests, [])
 
     def test_a_proxy_that_does_not_speak_http_is_named_and_not_asked(self) -> None:
         for page in ("http://a.example.com/", "https://a.example.com/"):
