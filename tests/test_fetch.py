@@ -217,6 +217,7 @@ class TestNoAnswer(unittest.TestCase):
             ConnectionAbortedError(),
             BrokenPipeError(),
             ssl.SSLEOFError(),
+            ssl.SSLZeroReturnError(),
         ):
             answers = [urllib.error.URLError(dropped), mock.DEFAULT]
             with (
@@ -235,7 +236,7 @@ class TestNoAnswer(unittest.TestCase):
 
         calls: list[bytes] = []
         with socket.create_server(("127.0.0.1", 0)) as listener:
-            server = threading.Thread(target=cut, args=(listener,))
+            server = threading.Thread(target=cut, args=(listener,), daemon=True)
             server.start()
             with self.assertRaises(Unreachable):
                 fetch("GET", f"https://127.0.0.1:{listener.getsockname()[1]}/")

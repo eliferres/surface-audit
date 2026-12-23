@@ -35,7 +35,13 @@ REDIRECTS = (301, 302, 303, 307, 308)
 USER_AGENT = f"surface-audit/{__version__} (+https://github.com/eliferres/surface-audit)"
 
 # The server closed the connection before it answered: worth one more try.
-DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError)
+DROPPED = (
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,  # a TLS handshake that is cut, in Python 3.9 with OpenSSL 3
+)
 
 PLAIN_WORDS: dict[type[Exception], str] = {
     ConnectionRefusedError: "connection refused",
