@@ -31,7 +31,7 @@ All notable changes to this project are documented in this file. The format is b
 - The 15-second limit covers the name lookup and every address of a host.
 - A connection the server drops before it answers is retried once, however it was dropped.
 - An answer that is cut off in the middle is an error. An open table whose rows were cut off was a warning, and the run could pass.
-- Control characters in a header are escaped in the console and the report. The report puts a value in a code span where Markdown would show something else, such as a picture or a tag.
+- Control characters in a header are escaped in the console and the report. The report puts a value in a code span where GitHub's Markdown would show something else, such as a picture, a tag or a mention.
 - A surface name that the terminal cannot show is printed as escapes. Before, it ended the run in a traceback.
 - A redirect to an address that is not http or https (for example `file:` or `ftp:`) is now refused and reported as unreachable. Before, a server under audit could redirect the tool to a local file, and the tool read it.
 
