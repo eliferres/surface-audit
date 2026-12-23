@@ -314,7 +314,7 @@ class TestNoAnswer(unittest.TestCase):
     def test_data_that_is_cut_off_is_no_answer(self) -> None:
         for status in (200, 206):
             with self.subTest(status=status), FakeServer({"/": cut_off(status)}) as server:
-                with self.assertRaisesRegex(Malformed, "^cut off after 3 bytes$"):
+                with self.assertRaisesRegex(Malformed, "^cut off before its end$"):
                     fetch("GET", server.url(), read_body=True)
                 self.assertEqual(fetch("GET", server.url()).status, status)  # no body was wanted
 

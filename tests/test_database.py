@@ -203,7 +203,10 @@ class TestTableList(DatabaseCase):
         rows = self.ask({ROOT: cut_off(200), table("orders"): ONE_ROW}, tables=["orders"])
         self.assertEqual(
             [(row.rule, row.result, row.answer) for row in rows],
-            [("T1", "error", "unreachable (cut off after 3 bytes)"), ("T2", "fail", "200, 1 row")],
+            [
+                ("T1", "error", "unreachable (cut off before its end)"),
+                ("T2", "fail", "200, 1 row"),
+            ],
         )
 
     def test_redirects_are_not_followed_so_keys_never_leave_the_origin(self) -> None:

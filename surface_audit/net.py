@@ -289,7 +289,7 @@ def _describe(cause: Exception) -> str:
     if _was_dropped(cause):
         return "connection dropped twice"  # after the first time it is tried again
     if isinstance(cause, http.client.IncompleteRead):
-        return f"cut off after {len(cause.partial)} bytes"
+        return "cut off before its end"
     if isinstance(cause, http.client.HTTPException):
         return f"malformed answer ({type(cause).__name__}: {str(cause)[:80]!r})"
     named = (words for kind, words in PLAIN_WORDS.items() if isinstance(cause, kind))
