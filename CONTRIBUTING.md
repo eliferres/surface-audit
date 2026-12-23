@@ -22,9 +22,13 @@ run time, never committed whole, so no scanner trips on this repository.
 When the tool gets no answer it reports an error and exits 2; a change that
 turns a missing answer into a pass will not be merged.
 
-Run the suite with `python -m unittest discover -s tests -v`. If a change
-alters what the demo prints, regenerate the transcript with
-`UPDATE_DEMO_TRANSCRIPT=1 python -m unittest tests.test_demo_transcript`
+Run the suite with `python -m unittest discover -s tests -v`. CI also runs
+`ruff check .`, `ruff format --check .`, strict `mypy` and a coverage floor;
+`pip install --group dev` installs the pinned versions it uses, and their
+settings are in `pyproject.toml`.
+
+If a change alters what the demo prints, regenerate the transcript with
+`UPDATE_DEMO_TRANSCRIPT=1 python -m unittest discover -s tests -p test_demo_transcript.py`
 and say so in the pull request. The picture in `demo/terminal.svg` is
 redrawn from the transcript by the maintainer, and its test fails until
 then, which is expected on such a pull request.
