@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import ssl
@@ -218,6 +219,7 @@ class TestNoAnswer(unittest.TestCase):
             BrokenPipeError(),
             ssl.SSLEOFError(),
             ssl.SSLZeroReturnError(),
+            OSError(errno.EINVAL, "Invalid argument"),
         ):
             answers = [urllib.error.URLError(dropped), mock.DEFAULT]
             with (

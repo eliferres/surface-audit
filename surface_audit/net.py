@@ -7,6 +7,7 @@ change anything on the surfaces it reads.
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import http.client
 import re
 import socket
@@ -34,13 +35,12 @@ WEB_SCHEMES = ("http", "https")
 REDIRECTS = (301, 302, 303, 307, 308)
 USER_AGENT = f"surface-audit/{__version__} (+https://github.com/eliferres/surface-audit)"
 
-# The server closed the connection before it answered: worth one more try.
 DROPPED = (
     ConnectionResetError,
     ConnectionAbortedError,
     BrokenPipeError,
     ssl.SSLEOFError,
-    ssl.SSLZeroReturnError,  # a TLS handshake that is cut, in Python 3.9 with OpenSSL 3
+    ssl.SSLZeroReturnError,  # the server ended the handshake; Python 3.9 says so of a cut one too
 )
 
 PLAIN_WORDS: dict[type[Exception], str] = {
@@ -257,13 +257,20 @@ def _attempt(send: Callable[[_Deadline], Answer]) -> Answer:
         raise kind(_describe(cause)) from cause
 
 
+def _was_dropped(cause: BaseException | None) -> bool:
+    """Whether the server closed the connection before it answered: worth one more try."""
+    # On macOS, setting up a connection that has just been reset is an invalid argument.
+    invalid = isinstance(cause, OSError) and cause.errno == errno.EINVAL
+    return invalid or isinstance(cause, DROPPED)
+
+
 def _request(method: str, headers: Mapping[str, str], read_body: bool, url: str) -> Answer:
     """Send once, and once more when the connection is dropped (a CDN edge recycling a socket)."""
     send = partial(_send, method, url, headers, read_body)
     try:
         return _attempt(send)
     except Unreachable as error:
-        if not isinstance(error.__cause__, DROPPED):
+        if not _was_dropped(error.__cause__):
             raise
     return _attempt(send)
 
