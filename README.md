@@ -156,7 +156,7 @@ In CI, with the config committed beside the site:
 - **A fixed list of secret shapes.** A key in a format not listed above is not found.
 - **The REST root is assumed at `/rest/v1/`**, as Supabase serves it. A PostgREST server whose root is elsewhere needs a proxy route at that path.
 - **Behind a proxy, an `http://` address is answered by the proxy.** A 403 of its own reads as a refusal by the site. An `https://` address goes through a tunnel, and a proxy that refuses one gives an error row.
-- **The proxy is the one that `http_proxy`, `https_proxy` and `no_proxy` name**, or without them the one in the settings of macOS or Windows. It has to speak http. For an `https://` page Python asks it for a tunnel in the clear, login included, even when the proxy's own address starts with `https://`. Write a `/` or an `@` in its password as `%2F` or `%40`.
+- **The proxy is the one that `http_proxy`, `https_proxy` and `no_proxy` name.** The one in the settings of macOS or Windows counts only when no variable that ends in `_proxy` is set. Either has to speak http. For an `https://` page Python asks it for a tunnel in the clear, login included, even when the proxy's own address starts with `https://`. Write a `/` or an `@` in its password as `%2F` or `%40`.
 - **H7 asks the root of each host on port 80**, unless `http_url` names another address.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to report a wrong grade or propose a rule, and [SECURITY.md](SECURITY.md) for a problem in the tool itself. MIT licensed, see [LICENSE](LICENSE).
