@@ -51,6 +51,14 @@ PLAIN_WORDS: dict[type[Exception], str] = {
 # A host name in plain letters or an IPv6 address in brackets, then perhaps a port.
 _HOST = re.compile(r"([\w-]{1,63}(\.[\w-]{1,63})*\.?|\[[\w:.%]+\])(:\d*)?", re.ASCII)
 
+# A proxy's address as urllib reads it: perhaps its kind, perhaps a name and a password, which may
+# hold a /, an @ or a # as it is, then the host.
+_PROXY = re.compile(
+    r"(?:(?:(?P<kind>[a-z][a-z\d+.-]*):)?//|(?![^/:]*:/|/))"
+    r"(?P<user>[^@]*@(?:[^@/]*@)*)?(?P<host>[^@/?#]*)(?:[/?#].*)?",
+    re.IGNORECASE | re.ASCII | re.DOTALL,
+)
+
 T = TypeVar("T")
 R = TypeVar("R")
 
@@ -180,6 +188,32 @@ class _WebHandler(urllib.request.AbstractHTTPHandler):
     http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
 
 
+def _checked_proxy(proxy: str) -> str:
+    """Return a proxy's address. One that is wrong is not shown, because it can hold a password."""
+    malformed = urllib.error.URLError("the address of the proxy in the environment is malformed")
+    parts = _PROXY.fullmatch(proxy.strip())
+    if parts is None:
+        raise malformed
+    kind = parts["kind"] or "http"
+    if kind.lower() not in WEB_SCHEMES:
+        raise urllib.error.URLError(f"the proxy in the environment is {kind}, not http")
+    try:
+        web_address(f"http://{parts['host']}")
+    except ValueError:
+        raise malformed from None
+    return f"{kind}://{parts['user'] or ''}{parts['host']}"
+
+
+class _Proxies(urllib.request.ProxyHandler):
+    """The proxies that the environment names, each checked before it is used."""
+
+    def proxy_open(self, req: urllib.request.Request, proxy: str, scheme: str) -> Any:
+        """Point the request at its proxy, unless no_proxy names the host."""
+        if urllib.request.proxy_bypass(req.host or ""):
+            return None
+        return super().proxy_open(req, _checked_proxy(proxy), scheme)
+
+
 def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
     """Build an opener that speaks http and https and nothing else.
 
@@ -187,9 +221,10 @@ def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
     every status is an answer, a redirect comes back to be checked first, and no address can reach
     the local disk. There is no cookie handler either, so no session is carried between requests.
     """
+    proxies = urllib.request.getproxies()
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.ProxyHandler())
-    opener.add_handler(urllib.request.UnknownHandler())  # refuses a proxy of another kind by name
+    opener.add_handler(_Proxies({name: proxies[name] for name in WEB_SCHEMES if name in proxies}))
+    opener.add_handler(urllib.request.UnknownHandler())  # any other kind of address is an error
     opener.add_handler(_WebHandler(deadline))
     return opener
 

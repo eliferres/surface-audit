@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import os
 import socket
@@ -45,30 +46,61 @@ class TestVerbs(unittest.TestCase):
         home = "https://github.com/eliferres/surface-audit"
         self.assertEqual(sent, f"surface-audit/{__version__} (+{home})")
 
-    def test_a_proxy_named_in_the_environment_is_used(self) -> None:
-        page = "http://a.example.com/page"
-        with FakeServer({page: (200, {}, b"")}) as proxy:
-            variables = {"http_proxy": proxy.url(""), "no_proxy": "other.example.com"}
-            with mock.patch.dict(os.environ, variables):
-                self.assertEqual(fetch("GET", page).status, 200)
-        self.assertEqual([request.path for request in proxy.requests], [page])
-
-    def test_a_proxy_that_does_not_speak_http_is_named_and_not_asked(self) -> None:
-        with FakeServer({}) as proxy:
-            variables = {"http_proxy": proxy.url("").replace("http:", "socks5h:"), "no_proxy": ""}
-            with (
-                mock.patch.dict(os.environ, variables),
-                self.assertRaisesRegex(Unreachable, "^unknown url type: socks5h$"),
-            ):
-                fetch("GET", "http://a.example.com/")
-        self.assertEqual(proxy.requests, [])
-
     def test_no_more_of_a_body_is_read_than_the_limit(self) -> None:
         with (
             FakeServer({"/": (200, {}, b"x" * 100)}) as server,
             mock.patch.object(net, "MAX_BODY", 10),
         ):
             self.assertEqual(fetch("GET", server.url(), read_body=True).body, b"x" * 10)
+
+
+class TestProxies(unittest.TestCase):
+    def through(self, proxy: str, page: str) -> int:
+        variables = {"http_proxy": proxy, "https_proxy": proxy, "no_proxy": "127.0.0.1"}
+        with mock.patch.dict(os.environ, variables):
+            return fetch("GET", page).status
+
+    def test_a_proxy_named_in_the_environment_is_used(self) -> None:
+        page = "http://a.example.com/page"
+        for typed, password in (("p%2Fw", "p/w"), ("p/w", "p/w"), ("p@w#1", "p@w#1")):
+            with self.subTest(typed=typed), FakeServer({page: (200, {}, b"")}) as proxy:
+                address = proxy.url("/").replace("//", f"//me:{typed}@")
+                self.assertEqual(self.through(f" {address} ", page), 200)
+                [request] = proxy.requests
+                login = base64.b64encode(f"me:{password}".encode()).decode()
+                self.assertEqual(request.path, page)
+                self.assertEqual(request.headers["Proxy-Authorization"], f"Basic {login}")
+
+    def test_a_host_that_no_proxy_names_is_asked_itself(self) -> None:
+        with FakeServer({"/": (200, {}, b"")}) as server:
+            self.assertEqual(self.through("not a proxy", server.url()), 200)
+
+    def test_a_proxy_that_does_not_speak_http_is_named_and_not_asked(self) -> None:
+        for page in ("http://a.example.com/", "https://a.example.com/"):
+            with self.subTest(page=page), FakeServer({}) as proxy:
+                socks = proxy.url("").replace("http://", "socks5h://me:hunter2@")
+                with self.assertRaises(Unreachable) as caught:
+                    self.through(socks, page)
+                self.assertEqual(proxy.requests, [])
+            words = "the proxy in the environment is socks5h, not http"
+            self.assertEqual(str(caught.exception), words)
+
+    def test_what_is_wrong_with_a_proxy_is_said_without_its_password(self) -> None:
+        for proxy in (
+            "http:/me:hunter2@127.0.0.1:1",
+            "http://me:hunter2",
+            "http://me:1#hunter2@/",
+            "http://me:hunter2@127.0.0.1:x",
+            "http://me:hunter2@127.0.0.1:99999",
+            "me:hunter2",
+            " ",
+        ):
+            for page in ("http://a.example.com/", "https://a.example.com/"):
+                with self.subTest(proxy=proxy, page=page):
+                    with self.assertRaises(Unreachable) as caught:
+                        self.through(proxy, page)
+                    words = "the address of the proxy in the environment is malformed"
+                    self.assertEqual(str(caught.exception), words)
 
 
 class TestAddresses(unittest.TestCase):
@@ -85,7 +117,8 @@ class TestAddresses(unittest.TestCase):
                 fetch("GET", url)
 
     def test_the_opener_itself_cannot_read_a_local_file(self) -> None:
-        with tempfile.NamedTemporaryFile() as local:
+        proxy = {"ftp_proxy": "http://127.0.0.1:1", "no_proxy": ""}
+        with tempfile.NamedTemporaryFile() as local, mock.patch.dict(os.environ, proxy):
             for url in (f"file://{local.name}", "ftp://127.0.0.1/x", "data:text/plain,x"):
                 with self.subTest(url=url), self.assertRaisesRegex(OSError, "unknown url type"):
                     net._opener(net._Deadline()).open(url)

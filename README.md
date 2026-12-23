@@ -155,6 +155,7 @@ In CI, with the config committed beside the site:
 - **No runtime-loaded scripts are seen.** S1 reads the built folder on disk. Scripts a page loads from other hosts, values injected at runtime and environment variables on the server are outside it. A policy set in a `<meta>` tag is not read either, so H2 and H3 can fail a page that sets one there.
 - **A fixed list of secret shapes.** A key in a format not listed above is not found.
 - **The REST root is assumed at `/rest/v1/`**, as Supabase serves it. A PostgREST server whose root is elsewhere needs a proxy route at that path.
+- **Behind a proxy, an `http://` address is answered by the proxy.** A 403 of its own reads as a refusal by the site. An `https://` address goes through a tunnel, and a proxy that refuses one gives an error row. The proxy is the one that `http_proxy`, `https_proxy` and `no_proxy` name, and it has to speak http.
 - **H7 asks the root of each host on port 80**, unless `http_url` names another address.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to report a wrong grade or propose a rule, and [SECURITY.md](SECURITY.md) for a problem in the tool itself. MIT licensed, see [LICENSE](LICENSE).
