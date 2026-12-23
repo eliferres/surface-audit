@@ -145,7 +145,7 @@ class TestErrors(RunCase):
 
     def test_a_problem_in_the_config_is_one_line_whatever_it_quotes(self) -> None:
         done = self.audit({"name": "a", "urls": ["https://a.example.com/api\n/orders"]})
-        self.assert_one_line(done, r"no address has: https://a.example.com/api\n/orders")
+        self.assert_one_line(done, r"does not print: https://a.example.com/api\n/orders")
 
     def test_bad_usage_is_one_line_and_exit_2(self) -> None:
         for args in ((), ("run",), ("scan", "x.json"), ("run", "x.json", "--bogus")):
@@ -278,24 +278,31 @@ class TestReport(RunCase):
         )
         text = self.report_text()
         self.assertIn("referrer-policy: a\\|b", text)
-        self.assertIn(r"frame-ancestors */\x1b\[2j", text)
+        self.assertIn(r"frame-ancestors */\x1b[2j", text)
         self.assertIn(r"frame-ancestors */\x1b[2j lets any site frame the page", done.stdout)
         self.assertNotIn("\x1b", text + done.stdout)
 
     def test_a_header_value_is_shown_as_it_is_and_not_as_markdown(self) -> None:
         for sent, shown in (
-            ("<img src=x>", r"\<img src=x>"),
-            ("![x](https://a.example.com/)", r"!\[x](https://a.example.com/)"),
-            ("`a`", r"\`a\`"),
+            ("camera=*, a_b_c=(self) | x=1&y=2", r"camera=*, a_b_c=(self) \| x=1&y=2"),
+            ("https://a.example/<img src=x>", "` https://a.example/<img src=x> `"),
+            ("![x](https://a.example/)", "` ![x](https://a.example/) `"),
             (
-                "https://*.a.example https://*.b.example",
-                r"https://\*.a.example https://\*.b.example",
+                "https://a.example/* https://b.example/*",
+                "` https://a.example/* https://b.example/* `",
             ),
-            ("camera=*", "camera=*"),
+            ("static/__tests__/a.js", "` static/__tests__/a.js `"),
+            ("~a~", "` ~a~ `"),
+            ("&lt;b&gt;", "` &lt;b&gt; `"),
+            (r"a|b\|c", r"` a\|b\\|c `"),
+            ("`a` ``b``", "``` `a` ``b`` ```"),
         ):
             row = Row("a", "H6", "pass", "GET /", sent, "present")
             with self.subTest(sent=sent):
                 self.assertIn(f"| GET / | {shown} | present |", render_markdown([row], "x", "now"))
+
+    def test_the_name_of_the_config_cannot_end_its_line(self) -> None:
+        self.assertIn("- Config: a\\nb\n", render_markdown([], "a\nb", "now"))
 
     def test_a_name_the_terminal_cannot_show_is_escaped_there_only(self) -> None:
         name = "\u05d0\u05ea\u05e8"

@@ -11,7 +11,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
-- H2 grades each way for script to run by the directive that limits it: script elements by `script-src-elem`, event handlers by `script-src-attr`, `eval` by `script-src`, each with its fallbacks. A policy that does not limit one of them, or that allows scripts from any site (`*`, `https:`, `http:` or `data:`), is a warning. Such a policy used to pass.
+- H2 grades each way for script to run by the directive that limits it: script elements by `script-src-elem`, event handlers by `script-src-attr`, `eval` by `script-src`, each with its fallbacks. A policy that does not limit one of them, or that allows scripts from any site (`*`, `https:`, `http:` or `data:`), is a warning. Only a `default-src` of `*` was one before.
 - `'unsafe-inline'` no longer warns beside a nonce, a hash or `'strict-dynamic'`, because browsers then ignore it.
 - `http_url` must start with `http://`. An `https://` address there tested the wrong door and could pass H7.
 - An address must name its host in plain letters, which for a name with accents is its `xn--` form, and without a user name.
@@ -22,7 +22,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Headers are graded as a browser reads them. Several policies are read together. The first of several `Strict-Transport-Security` headers decides, and one that repeats `max-age` or `includeSubDomains` fails. A repeated `X-Frame-Options` or `nosniff` no longer fails.
 - A linked folder under `built_dir` is read, and a folder that cannot be opened is an error. Both used to be skipped, so the scan could pass a folder that holds a secret.
-- A pipe or a device under `built_dir` is an error. Before, the scan never ended.
+- A pipe or a device under `built_dir` is an error. Before, a pipe kept the scan waiting for ever.
 - A table whose one row is over 10 MB fails as any open table does. Before, it was a warning.
 - G1 reads the repository in `repo_dir` even when the tool runs inside another repository's git hook.
 - A key-like string inside a longer word is no longer reported when the word falls on a chunk edge.
@@ -30,7 +30,7 @@ All notable changes to this project are documented in this file. The format is b
 - A malformed address, a key pasted with a line break and a config in an encoding that cannot be read are reported as configuration errors. A config in UTF-16 loads.
 - The 15-second limit covers the name lookup and every address of a host.
 - A connection the server drops before it answers is retried once, however it was dropped.
-- Control characters in a header are escaped in the console and the report. The report shows a value as it was sent where Markdown would turn it into a link, a picture or a tag.
+- Control characters in a header are escaped in the console and the report. The report puts a value in a code span where Markdown would show something else, such as a picture or a tag.
 - A surface name that the terminal cannot show is printed as escapes. Before, it ended the run in a traceback.
 - A redirect to an address that is not http or https (for example `file:` or `ftp:`) is now refused and reported as unreachable. Before, a server under audit could redirect the tool to a local file, and the tool read it.
 

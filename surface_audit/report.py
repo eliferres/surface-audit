@@ -14,6 +14,9 @@ from .version import __version__
 
 EXIT_CODES = {"PASS": 0, "FAIL": 1, "ERROR": 2}
 
+# What Markdown shows as something else: an escape, code, a tag, a link, a character, a style.
+_MARKUP = re.compile(r"[\\`<\[]|&#?\w+;|\*.*\*|~.*~|\b_")
+
 
 def counts(rows: list[Row]) -> dict[str, int]:
     """Count the rows by result, skipped ones aside."""
@@ -47,9 +50,13 @@ def printable(text: str) -> str:
 
 
 def _cell(text: str) -> str:
-    """Escape what Markdown would turn into a column, a link, a picture, a tag or a style."""
-    active = r"[\\|<\[`]" if text.count("*") < 2 else r"[\\|<\[`*]"  # one * alone is only a *
-    return printable(re.sub(active, r"\\\g<0>", text)) or " "
+    """Show text as it was sent, in a code span when Markdown would show something else."""
+    text = printable(text)
+    escaped = text.replace("|", r"\|")  # a pipe would end the cell, even in a code span
+    if not _MARKUP.search(text):
+        return escaped or " "
+    fence = "`" * (1 + max(map(len, re.findall("`+", text)), default=0))
+    return f"{fence} {escaped} {fence}"
 
 
 def render_markdown(rows: list[Row], config: str, started: str) -> str:
