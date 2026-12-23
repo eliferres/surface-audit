@@ -94,7 +94,7 @@ The config is one JSON object with a `surfaces` list. Relative folders are read 
 | `http_url` | The plain-http address H7 asks, starting with `http://`. Defaults to `http://<host>/` for each host in `urls`. |
 | `postgrest_url` | The project URL of a PostgREST or Supabase database; the tool asks `<postgrest_url>/rest/v1/`. Needs `anon_key`. |
 | `anon_key` | The public key the site's browser code uses: Supabase's anon JWT or its newer `sb_publishable_` key. A key that bypasses row security, a JWT carrying the `service_role` claim or an `sb_secret_` key, is refused before any request. |
-| `tables` | Tables to check in addition to those the OpenAPI description lists, and the whole list when the description is closed or cut off. |
+| `tables` | Tables to check in addition to those the OpenAPI description lists, and the whole list when the description is closed or shorter than announced. |
 | `public_tables` | Tables meant to be readable by anyone, such as a product catalog. Rows from these pass. |
 | `must_refuse` | Data routes that must answer 401 or 403 to a request with no session. Redirects are not followed. |
 | `built_dir` | The folder of the built site (`out/`, `dist/`) to scan for secrets. |
@@ -119,7 +119,7 @@ surface-audit --version
 |---|---|
 | 0 | No failures. Warnings may be present. |
 | 1 | One or more failures. |
-| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, dropped twice, or not finished within 15 seconds. A database answer that is cut off counts as none. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
+| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, dropped twice, or not finished within 15 seconds. Rows or a table list that were cut off count as no answer. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
 | 130 | Stopped with Ctrl-C, with no report. |
 
 Warnings never change the exit code: a warning is a finding you read, not one that fails the build.
@@ -155,7 +155,8 @@ In CI, with the config committed beside the site:
 - **No runtime-loaded scripts are seen.** S1 reads the built folder on disk. Scripts a page loads from other hosts, values injected at runtime and environment variables on the server are outside it. A policy set in a `<meta>` tag is not read either, so H2 and H3 can fail a page that sets one there.
 - **A fixed list of secret shapes.** A key in a format not listed above is not found.
 - **The REST root is assumed at `/rest/v1/`**, as Supabase serves it. A PostgREST server whose root is elsewhere needs a proxy route at that path.
-- **Behind a proxy, an `http://` address is answered by the proxy.** A 403 of its own reads as a refusal by the site. An `https://` address goes through a tunnel, and a proxy that refuses one gives an error row. The proxy is the one that `http_proxy`, `https_proxy` and `no_proxy` name, and it has to speak http.
+- **Behind a proxy, an `http://` address is answered by the proxy.** A 403 of its own reads as a refusal by the site. An `https://` address goes through a tunnel, and a proxy that refuses one gives an error row.
+- **The proxy is the one that `http_proxy`, `https_proxy` and `no_proxy` name**, or without them the one in the settings of macOS or Windows. It has to speak http. For an `https://` page Python asks it for a tunnel in the clear, login included, even when the proxy's own address starts with `https://`. Write a `/` or an `@` in its password as `%2F` or `%40`.
 - **H7 asks the root of each host on port 80**, unless `http_url` names another address.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to report a wrong grade or propose a rule, and [SECURITY.md](SECURITY.md) for a problem in the tool itself. MIT licensed, see [LICENSE](LICENSE).
