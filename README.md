@@ -119,7 +119,7 @@ surface-audit --version
 |---|---|
 | 0 | No failures. Warnings may be present. |
 | 1 | One or more failures. |
-| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, reset twice, or not finished within 15 seconds. A database answer that is cut off counts as none. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
+| 2 | A configuration error (one line on stderr, no request sent), or a surface that did not answer: refused, dropped twice, or not finished within 15 seconds. A database answer that is cut off counts as none. The 15 seconds cover the whole request, name lookup to last byte, so a server that sends one byte at a time cannot hold a run; the row reads `unreachable (timed out after 15 s)`. |
 | 130 | Stopped with Ctrl-C, with no report. |
 
 Warnings never change the exit code: a warning is a finding you read, not one that fails the build.

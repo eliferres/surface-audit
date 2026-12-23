@@ -289,9 +289,10 @@ class TestNoAnswer(unittest.TestCase):
         self.assertEqual(calls, [b"\x16"] * 2)  # how a TLS handshake starts
 
     def test_a_second_reset_is_unreachable(self) -> None:
-        with FakeServer({"/": hang_up}) as server, self.assertRaises(Unreachable):
-            fetch("GET", server.url())
-        self.assertEqual(server.verbs(), ["GET", "GET"])
+        with FakeServer({"/": hang_up}) as server:
+            with self.assertRaisesRegex(Unreachable, "^connection dropped twice$"):
+                fetch("GET", server.url())
+            self.assertEqual(server.verbs(), ["GET", "GET"])
 
     def test_a_malformed_answer_is_one_line(self) -> None:
         with FakeServer({"/": garbage}) as server, self.assertRaises(Malformed) as caught:
@@ -316,6 +317,8 @@ class TestNoAnswer(unittest.TestCase):
         for cause, words in (
             (untrusted, "TLS certificate not trusted: certificate has expired"),
             (socket.gaierror(8, "nodename nor servname provided"), "host name not found"),
+            (ConnectionResetError(54, "Connection reset by peer"), "connection dropped twice"),
+            (OSError(errno.EINVAL, "Invalid argument"), "connection dropped twice"),
             (OSError("two\nlines"), "two lines"),
             (OSError(), "OSError"),
         ):

@@ -282,6 +282,8 @@ def _describe(cause: Exception) -> str:
         return f"timed out after {TIMEOUT:g} s"
     if isinstance(cause, ssl.SSLCertVerificationError):
         return f"TLS certificate not trusted: {cause.verify_message}"
+    if _was_dropped(cause):
+        return "connection dropped twice"  # after the first time it is tried again
     if isinstance(cause, http.client.IncompleteRead):
         return f"cut off after {len(cause.partial)} bytes"
     if isinstance(cause, http.client.HTTPException):
