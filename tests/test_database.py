@@ -7,7 +7,7 @@ import threading
 import unittest
 from typing import Any
 
-from fakeserver import FakeServer, Handler, Reply, Route, closed_url, reply
+from fakeserver import FakeServer, Handler, Reply, Route, closed_url, cut_off, reply
 from helpers import make_jwt, surface
 
 from surface_audit import Row
@@ -197,6 +197,16 @@ class TestTableList(DatabaseCase):
         self.assertEqual(
             (row.rule, row.result, row.answer),
             ("T1", "error", "unreachable (connection refused)"),
+        )
+
+    def test_a_list_that_is_cut_off_is_an_error_and_the_config_is_still_checked(self) -> None:
+        rows = self.ask({ROOT: cut_off(200), table("orders"): ONE_ROW}, tables=["orders"])
+        self.assertEqual(
+            [(row.rule, row.result, row.answer) for row in rows],
+            [
+                ("T1", "error", "unreachable (cut off before its end)"),
+                ("T2", "fail", "200, 1 row"),
+            ],
         )
 
     def test_redirects_are_not_followed_so_keys_never_leave_the_origin(self) -> None:

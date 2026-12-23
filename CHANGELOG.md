@@ -30,7 +30,11 @@ All notable changes to this project are documented in this file. The format is b
 - A malformed address, a key pasted with a line break and a config in an encoding that cannot be read are reported as configuration errors. A config in UTF-16 loads.
 - The 15-second limit covers the name lookup and every address of a host.
 - A connection the server drops before it answers is retried once, however it was dropped.
-- Control characters in a header are escaped in the console and the report. The report puts a value in a code span where Markdown would show something else, such as a picture or a tag.
+- Rows or a table list that stop before their announced end are an error. An open table whose rows were cut off was a warning, and the run could pass.
+- A malformed proxy address in the environment is an error that does not show the address. Before, its password could end up in the report. A proxy that does not speak http, such as SOCKS, is named as the reason.
+- An `http://` page is asked over TLS when its proxy is an `https://` one. Before, with `https_proxy` set as well, the proxy's login went out in the clear.
+- A row shows the address that was sent. A `#` and what follows it are never sent, so they are no longer shown.
+- Control characters in a header are escaped in the console and the report. The report puts a value in a code span where GitHub's Markdown would show something else, such as a picture, a tag or a mention.
 - A surface name that the terminal cannot show is printed as escapes. Before, it ended the run in a traceback.
 - A redirect to an address that is not http or https (for example `file:` or `ftp:`) is now refused and reported as unreachable. Before, a server under audit could redirect the tool to a local file, and the tool read it.
 

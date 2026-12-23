@@ -7,6 +7,7 @@ change anything on the surfaces it reads.
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import http.client
 import re
 import socket
@@ -32,15 +33,15 @@ MAX_PARALLEL = 4  # requests at once; a small server queues 5 and drops the rest
 READ_ONLY = ("GET", "HEAD")
 WEB_SCHEMES = ("http", "https")
 REDIRECTS = (301, 302, 303, 307, 308)
+HOLDS_DATA = (200, 206)  # the body is what was asked for, whole or a part of it
 USER_AGENT = f"surface-audit/{__version__} (+https://github.com/eliferres/surface-audit)"
 
-# The server closed the connection before it answered: worth one more try.
 DROPPED = (
     ConnectionResetError,
     ConnectionAbortedError,
     BrokenPipeError,
     ssl.SSLEOFError,
-    ssl.SSLZeroReturnError,  # a TLS handshake that is cut, in Python 3.9 with OpenSSL 3
+    ssl.SSLZeroReturnError,  # the server ended the handshake; Python 3.9 says so of a cut one too
 )
 
 PLAIN_WORDS: dict[type[Exception], str] = {
@@ -50,6 +51,14 @@ PLAIN_WORDS: dict[type[Exception], str] = {
 
 # A host name in plain letters or an IPv6 address in brackets, then perhaps a port.
 _HOST = re.compile(r"([\w-]{1,63}(\.[\w-]{1,63})*\.?|\[[\w:.%]+\])(:\d*)?", re.ASCII)
+
+# A proxy's address as urllib reads it: perhaps its kind, perhaps a name and a password, which may
+# hold a /, an @ or a # as it is, then the host.
+_PROXY = re.compile(
+    r"(?:(?:(?P<kind>[a-z][a-z\d+.-]*):)?//|(?![^/:]*:/|/))"
+    r"(?P<user>[^@]*@(?:[^@/]*@)*)?(?P<host>[^@/?#]*)(?:[/?#].*)?",
+    re.IGNORECASE | re.ASCII | re.DOTALL,
+)
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -180,6 +189,36 @@ class _WebHandler(urllib.request.AbstractHTTPHandler):
     http_request = https_request = urllib.request.AbstractHTTPHandler.do_request_
 
 
+def _checked_proxy(proxy: str) -> str:
+    """Return a proxy's address. One that is wrong is not shown, because it can hold a password."""
+    malformed = urllib.error.URLError("the address of the proxy in the environment is malformed")
+    parts = _PROXY.fullmatch(proxy.strip())
+    if parts is None:
+        raise malformed
+    kind = parts["kind"] or "http"
+    if kind.lower() not in WEB_SCHEMES:
+        raise urllib.error.URLError(f"the proxy in the environment is {kind}, not http")
+    try:
+        web_address(f"http://{parts['host']}/")  # the slash keeps a blank at the end in sight
+    except ValueError:
+        raise malformed from None
+    return f"{kind}://{parts['user'] or ''}{parts['host']}"
+
+
+class _Proxies(urllib.request.ProxyHandler):
+    """The proxies that the environment names, each checked before it is used."""
+
+    def proxy_open(self, req: urllib.request.Request, proxy: str, scheme: str) -> Any:
+        """Point the request at its proxy, unless it has one or no_proxy names the host.
+
+        An http request comes back here when its proxy speaks https. Pointed at a proxy once more,
+        it would send the login in the clear.
+        """
+        if req.has_proxy() or urllib.request.proxy_bypass(req.host or ""):
+            return None
+        return super().proxy_open(req, _checked_proxy(proxy), scheme)
+
+
 def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
     """Build an opener that speaks http and https and nothing else.
 
@@ -187,9 +226,10 @@ def _opener(deadline: _Deadline) -> urllib.request.OpenerDirector:
     every status is an answer, a redirect comes back to be checked first, and no address can reach
     the local disk. There is no cookie handler either, so no session is carried between requests.
     """
+    proxies = urllib.request.getproxies()
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.ProxyHandler())
-    opener.add_handler(urllib.request.UnknownHandler())  # refuses a proxy of another kind by name
+    opener.add_handler(_Proxies({name: proxies[name] for name in WEB_SCHEMES if name in proxies}))
+    opener.add_handler(urllib.request.UnknownHandler())  # any other kind of address is an error
     opener.add_handler(_WebHandler(deadline))
     return opener
 
@@ -201,8 +241,21 @@ def _send(
         url, method=method, headers={"User-Agent": USER_AGENT, **headers}
     )
     with _opener(deadline).open(request, timeout=TIMEOUT) as response:
-        body = response.read(MAX_BODY) if read_body and method == "GET" else b""
+        body = _read(response) if read_body and method == "GET" else b""
         return Answer(response.status, response.headers, body, url, 0, method)
+
+
+def _read(response: http.client.HTTPResponse) -> bytes:
+    """Read a body up to MAX_BODY. Data that was cut off in the middle is an IncompleteRead."""
+    try:
+        body = response.read(MAX_BODY)
+        if response.length and len(body) < MAX_BODY:  # read() with a limit does not say so itself
+            raise http.client.IncompleteRead(body, response.length)
+    except http.client.IncompleteRead as cut:
+        if response.status in HOLDS_DATA:
+            raise
+        return cut.partial  # a refusal is in the status, whatever became of its text
+    return body
 
 
 def _within_deadline(work: Callable[[_Deadline], T]) -> T:
@@ -233,6 +286,10 @@ def _describe(cause: Exception) -> str:
         return f"timed out after {TIMEOUT:g} s"
     if isinstance(cause, ssl.SSLCertVerificationError):
         return f"TLS certificate not trusted: {cause.verify_message}"
+    if _was_dropped(cause):
+        return "connection dropped twice"  # after the first time it is tried again
+    if isinstance(cause, http.client.IncompleteRead):
+        return "cut off before its end"
     if isinstance(cause, http.client.HTTPException):
         return f"malformed answer ({type(cause).__name__}: {str(cause)[:80]!r})"
     named = (words for kind, words in PLAIN_WORDS.items() if isinstance(cause, kind))
@@ -249,13 +306,20 @@ def _attempt(send: Callable[[_Deadline], Answer]) -> Answer:
         raise kind(_describe(cause)) from cause
 
 
+def _was_dropped(cause: BaseException | None) -> bool:
+    """Whether the server closed the connection before it answered: worth one more try."""
+    # On macOS, setting up a connection that has just been reset is an invalid argument.
+    invalid = isinstance(cause, OSError) and cause.errno == errno.EINVAL
+    return invalid or isinstance(cause, DROPPED)
+
+
 def _request(method: str, headers: Mapping[str, str], read_body: bool, url: str) -> Answer:
     """Send once, and once more when the connection is dropped (a CDN edge recycling a socket)."""
     send = partial(_send, method, url, headers, read_body)
     try:
         return _attempt(send)
     except Unreachable as error:
-        if not isinstance(error.__cause__, DROPPED):
+        if not _was_dropped(error.__cause__):
             raise
     return _attempt(send)
 
@@ -271,14 +335,14 @@ def is_web_url(url: str) -> bool:
 
 
 def web_address(text: str) -> str:
-    """Return an address as it is sent: trimmed, with spaces and accents escaped as browsers do.
+    """Return an address as a browser sends it: trimmed, escaped and without its #fragment.
 
     Raises ValueError for one that cannot be asked; its message goes on from "the address".
     """
     text = text.strip()
     if not text.isprintable():
         raise ValueError("holds a line break or another character that does not print")
-    url = quote(text, safe=string.punctuation)
+    url = quote(text, safe=string.punctuation).partition("#")[0]
     if not is_web_url(url):
         raise ValueError("is not an http or https URL")
     if not _HOST.fullmatch(unquote(urlsplit(url).netloc)):

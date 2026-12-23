@@ -293,9 +293,17 @@ class TestReport(RunCase):
             ),
             ("static/__tests__/a.js", "` static/__tests__/a.js `"),
             ("~a~", "` ~a~ `"),
-            ("&lt;b&gt;", "` &lt;b&gt; `"),
+            ("&lt;b&#62;", "` &lt;b&#62; `"),
+            ("&#60;", "` &#60; `"),
+            ("$a$", "` $a$ `"),
+            (":zap:", "` :zap: `"),
+            ("by @a, a@b", "` by @a, a@b `"),
+            ("a/b#1", "` a/b#1 `"),
+            ("a@b, a # b, $a, 1:2", "a@b, a # b, $a, 1:2"),
             (r"a|b\|c", r"` a\|b\\|c `"),
             ("`a` ``b``", "``` `a` ``b`` ```"),
+            ("`" * 79, " ".join(["`" * 80, "`" * 79, "`" * 80])),
+            ("`" * 80 + "[a](b)", "` " + r"\x60" * 80 + "[a](b) `"),  # 81 would open no code span
         ):
             row = Row("a", "H6", "pass", "GET /", sent, "present")
             with self.subTest(sent=sent):

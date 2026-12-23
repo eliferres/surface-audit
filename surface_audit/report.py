@@ -14,8 +14,9 @@ from .version import __version__
 
 EXIT_CODES = {"PASS": 0, "FAIL": 1, "ERROR": 2}
 
-# What Markdown shows as something else: an escape, code, a tag, a link, a character, a style.
-_MARKUP = re.compile(r"[\\`<\[]|&#?\w+;|\*.*\*|~.*~|\b_")
+# What GitHub's Markdown shows as something else: an escape, code, a tag, a link, a character, a
+# style, a formula, an emoji, or a mention of a person or an issue.
+_MARKUP = re.compile(r"[\\`<\[]|&#?\w+;|\*.*\*|~.*~|\b_|\$.*\$|:[\w+-]+:|\B@\w|#\d", re.ASCII)
 
 
 def counts(rows: list[Row]) -> dict[str, int]:
@@ -51,7 +52,8 @@ def printable(text: str) -> str:
 
 def _cell(text: str) -> str:
     """Show text as it was sent, in a code span when Markdown would show something else."""
-    text = printable(text)
+    # GitHub reads more than 80 backticks in a row as text, so a value must not need them.
+    text = re.sub("`{80,}", lambda run: r"\x60" * len(run[0]), printable(text))
     escaped = text.replace("|", r"\|")  # a pipe would end the cell, even in a code span
     if not _MARKUP.search(text):
         return escaped or " "

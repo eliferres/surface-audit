@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import errno
 import os
 import socket
 import ssl
@@ -12,7 +14,17 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from fakeserver import Drip, FakeServer, Handler, closed_url, garbage, hang_up, reply, slow
+from fakeserver import (
+    Drip,
+    FakeServer,
+    Handler,
+    closed_url,
+    cut_off,
+    garbage,
+    hang_up,
+    reply,
+    slow,
+)
 from helpers import NOT_WEB_ADDRESSES
 
 from surface_audit import Unreachable, __version__, fetch, net
@@ -44,30 +56,68 @@ class TestVerbs(unittest.TestCase):
         home = "https://github.com/eliferres/surface-audit"
         self.assertEqual(sent, f"surface-audit/{__version__} (+{home})")
 
-    def test_a_proxy_named_in_the_environment_is_used(self) -> None:
-        page = "http://a.example.com/page"
-        with FakeServer({page: (200, {}, b"")}) as proxy:
-            variables = {"http_proxy": proxy.url(""), "no_proxy": "other.example.com"}
-            with mock.patch.dict(os.environ, variables):
-                self.assertEqual(fetch("GET", page).status, 200)
-        self.assertEqual([request.path for request in proxy.requests], [page])
-
-    def test_a_proxy_that_does_not_speak_http_is_named_and_not_asked(self) -> None:
-        with FakeServer({}) as proxy:
-            variables = {"http_proxy": proxy.url("").replace("http:", "socks5h:"), "no_proxy": ""}
-            with (
-                mock.patch.dict(os.environ, variables),
-                self.assertRaisesRegex(Unreachable, "^unknown url type: socks5h$"),
-            ):
-                fetch("GET", "http://a.example.com/")
-        self.assertEqual(proxy.requests, [])
-
     def test_no_more_of_a_body_is_read_than_the_limit(self) -> None:
         with (
             FakeServer({"/": (200, {}, b"x" * 100)}) as server,
             mock.patch.object(net, "MAX_BODY", 10),
         ):
             self.assertEqual(fetch("GET", server.url(), read_body=True).body, b"x" * 10)
+
+
+class TestProxies(unittest.TestCase):
+    def through(self, proxy: str, page: str, no_proxy: str = "127.0.0.1") -> int:
+        variables = {"http_proxy": proxy, "https_proxy": proxy, "no_proxy": no_proxy}
+        with mock.patch.dict(os.environ, variables):
+            return fetch("GET", page).status
+
+    def test_a_proxy_named_in_the_environment_is_used(self) -> None:
+        page = "http://a.example.com/page"
+        for typed, password in (("p%2Fw", "p/w"), ("p/w", "p/w"), ("p@w#1", "p@w#1")):
+            with self.subTest(typed=typed), FakeServer({page: (200, {}, b"")}) as proxy:
+                address = proxy.url("/").replace("//", f"//me:{typed}@")
+                self.assertEqual(self.through(f" {address} ", page), 200)
+                [request] = proxy.requests
+                login = base64.b64encode(f"me:{password}".encode()).decode()
+                self.assertEqual(request.path, page)
+                self.assertEqual(request.headers["Proxy-Authorization"], f"Basic {login}")
+
+    def test_a_host_that_no_proxy_names_is_asked_itself(self) -> None:
+        with FakeServer({"/": (200, {}, b"")}) as server:
+            self.assertEqual(self.through("not a proxy", server.url()), 200)
+
+    def test_a_proxy_that_speaks_https_gets_nothing_in_the_clear(self) -> None:
+        with FakeServer({}) as proxy, self.assertRaisesRegex(Unreachable, "SSL"):
+            address = proxy.url("").replace("http://", "https://me:hunter2@")
+            self.through(address, "http://a.example.com/", no_proxy="")
+        self.assertEqual(proxy.requests, [])
+
+    def test_a_proxy_that_does_not_speak_http_is_named_and_not_asked(self) -> None:
+        for page in ("http://a.example.com/", "https://a.example.com/"):
+            with self.subTest(page=page), FakeServer({}) as proxy:
+                socks = proxy.url("").replace("http://", "socks5h://me:hunter2@")
+                with self.assertRaises(Unreachable) as caught:
+                    self.through(socks, page)
+                self.assertEqual(proxy.requests, [])
+            words = "the proxy in the environment is socks5h, not http"
+            self.assertEqual(str(caught.exception), words)
+
+    def test_what_is_wrong_with_a_proxy_is_said_without_its_password(self) -> None:
+        for proxy in (
+            "http:/me:hunter2@127.0.0.1:1",
+            "http://me:hunter2",
+            "http://me:1#hunter2@/",
+            "http://me:1@hunter2 /@127.0.0.1:1",
+            "http://me:hunter2@127.0.0.1:x",
+            "http://me:hunter2@127.0.0.1:99999",
+            "me:hunter2",
+            " ",
+        ):
+            for page in ("http://a.example.com/", "https://a.example.com/"):
+                with self.subTest(proxy=proxy, page=page):
+                    with self.assertRaises(Unreachable) as caught:
+                        self.through(proxy, page)
+                    words = "the address of the proxy in the environment is malformed"
+                    self.assertEqual(str(caught.exception), words)
 
 
 class TestAddresses(unittest.TestCase):
@@ -84,7 +134,8 @@ class TestAddresses(unittest.TestCase):
                 fetch("GET", url)
 
     def test_the_opener_itself_cannot_read_a_local_file(self) -> None:
-        with tempfile.NamedTemporaryFile() as local:
+        proxy = {"ftp_proxy": "http://127.0.0.1:1", "no_proxy": ""}
+        with tempfile.NamedTemporaryFile() as local, mock.patch.dict(os.environ, proxy):
             for url in (f"file://{local.name}", "ftp://127.0.0.1/x", "data:text/plain,x"):
                 with self.subTest(url=url), self.assertRaisesRegex(OSError, "unknown url type"):
                     net._opener(net._Deadline()).open(url)
@@ -95,6 +146,11 @@ class TestAddresses(unittest.TestCase):
             for typed in ("/caf\u00e9 menu", "/caf%C3%A9%20menu", "/caf\u00e9 menu \n"):
                 with self.subTest(typed=typed):
                     self.assertEqual(fetch("GET", f" {server.url(typed)}").url, sent)
+
+    def test_an_address_is_shown_as_it_is_sent_so_without_its_fragment(self) -> None:
+        with FakeServer({"/a?b": (200, {}, b"")}) as server:
+            answer = fetch("GET", server.url("/a?b#/c#d"))
+        self.assertEqual((answer.url, server.requests[0].path), (server.url("/a?b"), "/a?b"))
 
     def test_an_address_with_a_character_no_one_sees_is_refused(self) -> None:
         for hidden in ("\n", "\t", "\u00a0", "\u200b", "\ud800"):
@@ -218,6 +274,7 @@ class TestNoAnswer(unittest.TestCase):
             BrokenPipeError(),
             ssl.SSLEOFError(),
             ssl.SSLZeroReturnError(),
+            OSError(errno.EINVAL, "Invalid argument"),
         ):
             answers = [urllib.error.URLError(dropped), mock.DEFAULT]
             with (
@@ -244,14 +301,27 @@ class TestNoAnswer(unittest.TestCase):
         self.assertEqual(calls, [b"\x16"] * 2)  # how a TLS handshake starts
 
     def test_a_second_reset_is_unreachable(self) -> None:
-        with FakeServer({"/": hang_up}) as server, self.assertRaises(Unreachable):
-            fetch("GET", server.url())
-        self.assertEqual(server.verbs(), ["GET", "GET"])
+        with FakeServer({"/": hang_up}) as server:
+            with self.assertRaisesRegex(Unreachable, "^connection dropped twice$"):
+                fetch("GET", server.url())
+            self.assertEqual(server.verbs(), ["GET", "GET"])
 
     def test_a_malformed_answer_is_one_line(self) -> None:
         with FakeServer({"/": garbage}) as server, self.assertRaises(Malformed) as caught:
             fetch("HEAD", server.url())
         self.assertEqual(str(caught.exception), "malformed answer (BadStatusLine: '\\r\\n')")
+
+    def test_data_that_is_cut_off_is_no_answer(self) -> None:
+        for status in (200, 206):
+            with self.subTest(status=status), FakeServer({"/": cut_off(status)}) as server:
+                with self.assertRaisesRegex(Malformed, "^cut off before its end$"):
+                    fetch("GET", server.url(), read_body=True)
+                self.assertEqual(fetch("GET", server.url()).status, status)  # no body was wanted
+
+    def test_a_refusal_is_a_refusal_even_when_its_text_is_cut_off(self) -> None:
+        with FakeServer({"/": cut_off(401)}) as server:
+            answer = fetch("GET", server.url(), read_body=True)
+        self.assertEqual((answer.status, answer.body), (401, b"[{}"))
 
     def test_each_kind_of_failure_is_named_in_plain_words(self) -> None:
         untrusted = ssl.SSLCertVerificationError()
@@ -259,6 +329,8 @@ class TestNoAnswer(unittest.TestCase):
         for cause, words in (
             (untrusted, "TLS certificate not trusted: certificate has expired"),
             (socket.gaierror(8, "nodename nor servname provided"), "host name not found"),
+            (ConnectionResetError(54, "Connection reset by peer"), "connection dropped twice"),
+            (OSError(errno.EINVAL, "Invalid argument"), "connection dropped twice"),
             (OSError("two\nlines"), "two lines"),
             (OSError(), "OSError"),
         ):
