@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Container, Iterator
 from typing import BinaryIO
@@ -69,6 +71,8 @@ def _is_secret(shape: str, text: bytes, allowed: Container[str]) -> bool:
 
 def scan_file(path: str, allowed: Container[str]) -> list[tuple[int, str]]:
     """Return (byte offset, shape) for every secret shape in the file."""
+    if not stat.S_ISREG(os.stat(path).st_mode):  # a pipe or a device may never end
+        raise OSError(errno.EINVAL, "not a regular file", path)
     with open(path, "rb") as file:
         return sorted(
             (offset + match.start(), shape)
@@ -80,10 +84,19 @@ def scan_file(path: str, allowed: Container[str]) -> list[tuple[int, str]]:
 
 
 def _files(root: str) -> tuple[list[str], list[OSError]]:
-    """List every file under root in a stable order, and every folder that could not be listed."""
+    """List every file under root in a stable order, and every folder that could not be listed.
+
+    A linked folder is followed, because its files are served like the others.
+    """
     files: list[str] = []
     unlisted: list[OSError] = []
-    for folder, subfolders, names in os.walk(root, onerror=unlisted.append):
+    seen = set()
+    for folder, subfolders, names in os.walk(root, onerror=unlisted.append, followlinks=True):
+        real = os.path.realpath(folder)
+        if real in seen:  # a second way to a folder already listed, perhaps a loop
+            subfolders.clear()
+            continue
+        seen.add(real)
         subfolders.sort()
         files += [os.path.join(folder, name) for name in sorted(names)]
     return files, unlisted

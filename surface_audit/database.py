@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .config import Surface
 from .keys import jwt_claims
-from .net import Answer, Unreachable, fetch, in_parallel
+from .net import MAX_BODY, Answer, Unreachable, fetch, in_parallel
 from .rules import FAIL, PASS, WARN, Row, Verdict, counted, unreachable
 
 
@@ -75,16 +75,24 @@ def _grade_list(answer: Answer, described: list[str] | None, configured: list[st
     return Verdict(FAIL, line, why)
 
 
+def _row_count(body: bytes) -> int | None:
+    """Count the rows in a JSON list, or return None for any other body."""
+    if len(body) == MAX_BODY and body.startswith(b"["):
+        return 1  # the one row asked for, too long to be read whole
+    rows = _json(body)
+    return len(rows) if isinstance(rows, list) else None
+
+
 def _grade_table(table: str, answer: Answer, *, public: bool) -> Verdict:
     """T2: rows for a stranger are a failure, unless the config says the table is public."""
     status = answer.status
     if status in (401, 403):
         return Verdict(PASS, str(status), f"{table}: closed to anonymous reads")
-    rows = _json(answer.body) if status in (200, 206) else None
-    if not isinstance(rows, list):
+    rows = _row_count(answer.body) if status in (200, 206) else None
+    if rows is None:
         why = f"{table}: answered {status}, neither rows nor a refusal"
         return Verdict(WARN, str(status), why)
-    line = f"{status}, {counted(len(rows), 'row')}"
+    line = f"{status}, {counted(rows, 'row')}"
     if not rows:
         return Verdict(PASS, line, f"{table}: closed to anonymous reads (no row came back)")
     if public:
@@ -93,7 +101,8 @@ def _grade_table(table: str, answer: Answer, *, public: bool) -> Verdict:
 
 
 def _table_row(surface: Surface, door: RestDoor, table: str) -> Row:
-    path = f"{quote(table, safe='')}?select=*&limit=1"
+    name = quote(table, safe="", errors="surrogatepass")  # JSON can spell half a character
+    path = f"{name}?select=*&limit=1"
     try:
         answer = door.get(path)
         verdict = _grade_table(table, answer, public=table in surface.public_tables)

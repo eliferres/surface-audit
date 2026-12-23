@@ -80,6 +80,20 @@ class TestShapes(FolderCase):
         self.assertEqual(self.scan()[0].result, "fail")
         self.assertEqual(self.scan(anon_key=stripe)[0].result, "pass")
 
+    def test_an_oauth_token_of_github_is_a_github_token(self) -> None:
+        self.put("app.js", "gh" + "o_" + "a" * 36)
+        self.assertEqual(self.scan()[0].answer, "GitHub token at byte 0")
+
+    def test_a_linked_folder_is_read_once_and_a_loop_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as shared:
+            Path(shared, "app.js").write_text(PLANTED["GitHub token"], encoding="utf-8")
+            Path(shared, "loop").symlink_to(self.root)
+            for name in ("assets", "copy"):
+                (self.root / name).symlink_to(shared)
+            [row] = self.scan()
+        self.assertEqual(row.request, f"read {self.root}/assets/app.js")
+        self.assertEqual(row.result, "fail")
+
     def test_every_file_is_read_whatever_its_name(self) -> None:
         self.put("_next/static/chunks/a.js", "")
         self.put("deep/er/data.json.map", PLANTED["AWS access key id"])
@@ -101,6 +115,10 @@ class TestUnreadable(FolderCase):
         (self.root / "app.js").symlink_to(self.root / "gone.js")
         self.assert_unread("app.js")
 
+    def test_a_pipe_which_would_never_end(self) -> None:
+        os.mkfifo(self.root / "pipe")
+        self.assert_unread("pipe")
+
     @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
     def test_a_folder(self) -> None:
         locked = self.root / "assets"
@@ -112,10 +130,11 @@ class TestUnreadable(FolderCase):
 class TestChunks(FolderCase):
     def test_a_secret_across_a_chunk_edge_is_found_once(self) -> None:
         secret = PLANTED["service-role JWT"]
-        with mock.patch.object(files, "CHUNK", 64), mock.patch.object(files, "OVERLAP", 400):
-            for start in range(0, 200, 7):
+        overlap = len(secret) + 1  # the least that never cuts it
+        with mock.patch.object(files, "CHUNK", 64), mock.patch.object(files, "OVERLAP", overlap):
+            for start in range(200):
                 with self.subTest(start=start):
-                    path = self.put("a.js", "x" * start + secret + "y" * 300)
+                    path = self.put("a.js", "x" * start + secret + ";" * 600)
                     self.assertEqual(scan_file(path, set()), [(start, "service-role JWT")])
 
     def test_a_word_cut_by_a_chunk_edge_is_not_mistaken_for_a_key(self) -> None:

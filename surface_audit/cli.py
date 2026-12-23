@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import sys
 import time
 from collections.abc import Sequence
@@ -14,14 +16,21 @@ from .config import ConfigError, Surface, load
 from .database import database_rows
 from .files import secret_rows, tracked_rows
 from .net import in_parallel
-from .report import exit_code, render_json, render_markdown, render_text, write_report
+from .report import (
+    exit_code,
+    printable,
+    render_json,
+    render_markdown,
+    render_text,
+    write_report,
+)
 from .rules import Row
 from .version import __version__
 from .web import http_urls, page_rows, redirect_row, refusal_row
 
 
-class ReportError(Exception):
-    """The report could not be written: exit 2."""
+class OutputError(Exception):
+    """The report or the result could not be written: exit 2."""
 
 
 def audit(surface: Surface) -> list[Row]:
@@ -75,22 +84,37 @@ def _run(config: str, out: str) -> tuple[list[Row], str]:
         return rows, write_report(out, render_markdown(rows, config, started))
     except OSError as error:
         reason = error.strerror or error
-        raise ReportError(f"cannot write the report in {out}: {reason}") from error
+        raise OutputError(f"cannot write the report in {out}: {reason}") from error
 
 
-def _stop(message: str) -> NoReturn:
-    print(f"surface-audit: {message}", file=sys.stderr)
-    sys.exit(2)
+def _show(text: str) -> None:
+    """Print the result, with what the terminal's encoding lacks shown as escapes."""
+    if sys.stdout is None:  # closed from the start, as >&- does
+        return
+    encoding = sys.stdout.encoding or "utf-8"
+    try:
+        print(text.encode(encoding, "backslashreplace").decode(encoding), flush=True)
+    except OSError as error:
+        # The rest goes nowhere, for what Python still holds would fail again when it exits.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        raise OutputError(f"cannot write the result: {error.strerror}") from error
+
+
+def _stop(message: str, code: int = 2) -> NoReturn:
+    print(f"surface-audit: {printable(message)}", file=sys.stderr)
+    sys.exit(code)
 
 
 def main(argv: Sequence[str] | None = None) -> NoReturn:
-    """Run the command line, then exit 0 (clean), 1 (findings) or 2 (no verdict)."""
+    """Run the command line, then exit 0 (clean), 1 (findings), 2 (no verdict) or 130 (Ctrl-C)."""
     args = parse_args(argv)
     try:
         rows, path = _run(args.config, args.out)
-    except (ConfigError, ReportError) as error:
+        _show(render_json(rows, path) if args.json else render_text(rows, path))
+    except (ConfigError, OutputError) as error:
         _stop(str(error))
+    except KeyboardInterrupt:
+        _stop("interrupted", 128 + signal.SIGINT)
     except Exception as error:  # a bug must still end in one line and exit 2, never a traceback
         _stop(f"internal error: {type(error).__name__}: {error}")
-    print(render_json(rows, path) if args.json else render_text(rows, path))
     sys.exit(exit_code(rows))

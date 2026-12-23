@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 from collections import Counter
@@ -40,13 +41,15 @@ def summary(rows: list[Row]) -> str:
     )
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     """Escape control characters: a header value must not steer a terminal or end a row."""
     return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
 
 
 def _cell(text: str) -> str:
-    return _printable(text.replace("\\", "\\\\").replace("|", "\\|")) or " "
+    """Escape what Markdown would turn into a column, a link, a picture, a tag or a style."""
+    active = r"[\\|<\[`]" if text.count("*") < 2 else r"[\\|<\[`*]"  # one * alone is only a *
+    return printable(re.sub(active, r"\\\g<0>", text)) or " "
 
 
 def render_markdown(rows: list[Row], config: str, started: str) -> str:
@@ -56,7 +59,7 @@ def render_markdown(rows: list[Row], config: str, started: str) -> str:
         "",
         f"- Run: {started}",
         f"- Tool: surface-audit {__version__}",
-        f"- Config: {config}",
+        f"- Config: {printable(config)}",
         f"- {summary(rows)}",
         "",
         "Each row can be re-run by hand. The request column is the exact method and URL sent, with "
@@ -73,7 +76,7 @@ def render_markdown(rows: list[Row], config: str, started: str) -> str:
 
 def _finding(row: Row) -> str:
     why = row.answer if row.result == ERROR else row.detail
-    return _printable(f"{row.result:<5} {row.rule}  {row.surface}  {why} ({row.request})")
+    return printable(f"{row.result:<5} {row.rule}  {row.surface}  {why} ({row.request})")
 
 
 def render_text(rows: list[Row], report_path: str) -> str:

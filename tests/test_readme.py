@@ -7,6 +7,7 @@ import re
 import unittest
 
 from helpers import ROOT
+from test_demo_transcript import same_run
 
 from surface_audit import RULES
 from surface_audit.config import FIELDS, LIST_FIELDS, TEXT_FIELDS
@@ -29,7 +30,7 @@ class TestReadme(unittest.TestCase):
         shown = README.split("run demo/surfaces.json\n```\n\n```text\n")[1].split("\n```")[0]
         transcript = (ROOT / "demo" / "transcript.json").read_text(encoding="utf-8")
         recorded = json.loads(transcript)[0]["out"]
-        self.assertEqual(shown, recorded.rsplit("\nexit ", 1)[0])
+        self.assertEqual(same_run(shown), same_run(recorded.rsplit("\nexit ", 1)[0]))
 
     def test_the_one_rule_comes_before_everything_else(self) -> None:
         permission = "**Run it only against surfaces you own or have written permission to test.**"

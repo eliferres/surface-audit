@@ -28,7 +28,8 @@ Run the suite with `python -m unittest discover -s tests -v`. CI also runs
 settings are in `pyproject.toml`.
 
 If a change alters what the demo prints, regenerate the transcript with
-`UPDATE_DEMO_TRANSCRIPT=1 python -m unittest discover -s tests -p test_demo_transcript.py`
-and say so in the pull request. The picture in `demo/terminal.svg` is
-redrawn from the transcript by the maintainer, and its test fails until
-then, which is expected on such a pull request.
+`UPDATE_DEMO_TRANSCRIPT=1 python -m unittest discover -s tests -p test_demo_transcript.py`,
+copy the new lines into the README, and say so in the pull request. The
+picture in `demo/terminal.svg` is redrawn from the transcript by the
+maintainer, and its test fails until then, which is expected on such a
+pull request.

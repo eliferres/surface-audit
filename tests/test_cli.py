@@ -5,20 +5,25 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from fakeserver import FakeServer, Handler, Route, closed_url, reply
-from helpers import make_jwt, run_tool, surface
+from fakeserver import FakeServer, Handler, Route, closed_url, reply, slow
+from helpers import ROOT, make_jwt, run_tool, surface
 
 import surface_audit
-from surface_audit.report import write_report
+from surface_audit import Row
+from surface_audit.report import render_markdown, write_report
 
 REPORT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}-\d{4}-[0-9a-f]{6}\.md")
 GOOD = {
@@ -138,6 +143,10 @@ class TestErrors(RunCase):
                 self.assert_one_line(done, reason)
                 self.assertEqual(server.requests, [])
 
+    def test_a_problem_in_the_config_is_one_line_whatever_it_quotes(self) -> None:
+        done = self.audit({"name": "a", "urls": ["https://a.example.com/api\n/orders"]})
+        self.assert_one_line(done, r"no address has: https://a.example.com/api\n/orders")
+
     def test_bad_usage_is_one_line_and_exit_2(self) -> None:
         for args in ((), ("run",), ("scan", "x.json"), ("run", "x.json", "--bogus")):
             with self.subTest(args=args):
@@ -162,9 +171,58 @@ class TestErrors(RunCase):
             stderr.getvalue(), "surface-audit: internal error: RuntimeError: something broke\n"
         )
 
+    def test_a_result_that_nobody_reads_any_more_is_one_line_and_exit_2(self) -> None:
+        self.config({"name": "a", "repo_dir": "."})
+        reading, writing = os.pipe()
+        os.close(reading)
+        with open(writing, "wb") as closed:
+            done = run_tool(self.folder, "run", "surfaces.json", stdout=closed.fileno())
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(done.stderr, "surface-audit: cannot write the result: Broken pipe\n")
+        self.assertEqual(len(self.reports()), 1)
+
+    def test_a_closed_output_still_leaves_the_report_and_the_exit_code(self) -> None:
+        self.config({"name": "a", "built_dir": "."})
+        done = subprocess.run(
+            ["sh", "-c", '"$0" -m surface_audit run surfaces.json >&-', sys.executable],
+            cwd=self.folder,
+            env={**os.environ, "PYTHONPATH": str(ROOT)},
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual(len(self.reports()), 1)
+
     def test_version(self) -> None:
         done = run_tool(self.folder, "--version")
         self.assertEqual((done.returncode, done.stdout), (0, "surface-audit 0.1.0\n"))
+
+
+class TestInterrupt(RunCase):
+    def test_ctrl_c_ends_a_slow_run_at_once_in_one_line(self) -> None:
+        pages = {f"/{number}": slow(10) for number in range(8)}
+        with FakeServer(pages) as server:
+            self.config({"name": "a", "urls": [server.url(path) for path in pages]})
+            # A child inherits an ignored Ctrl-C, as when this suite itself runs in the background.
+            kept = signal.signal(signal.SIGINT, signal.SIG_DFL)
+            run = subprocess.Popen(
+                [sys.executable, "-m", "surface_audit", "run", "surfaces.json"],
+                cwd=self.folder,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            signal.signal(signal.SIGINT, kept)
+            end = time.monotonic() + 10
+            while len(server.requests) < 4 and time.monotonic() < end:
+                time.sleep(0.02)
+            interrupted = time.monotonic()
+            run.send_signal(signal.SIGINT)
+            out, err = run.communicate(timeout=30)
+        self.assertLess(time.monotonic() - interrupted, 3.0)
+        self.assertEqual((run.returncode, out, err), (130, "", "surface-audit: interrupted\n"))
+        self.assertEqual(self.reports(), [])
 
 
 class TestReport(RunCase):
@@ -220,9 +278,32 @@ class TestReport(RunCase):
         )
         text = self.report_text()
         self.assertIn("referrer-policy: a\\|b", text)
-        self.assertIn(r"frame-ancestors */\x1b[2j", text)
+        self.assertIn(r"frame-ancestors */\x1b\[2j", text)
         self.assertIn(r"frame-ancestors */\x1b[2j lets any site frame the page", done.stdout)
         self.assertNotIn("\x1b", text + done.stdout)
+
+    def test_a_header_value_is_shown_as_it_is_and_not_as_markdown(self) -> None:
+        for sent, shown in (
+            ("<img src=x>", r"\<img src=x>"),
+            ("![x](https://a.example.com/)", r"!\[x](https://a.example.com/)"),
+            ("`a`", r"\`a\`"),
+            (
+                "https://*.a.example https://*.b.example",
+                r"https://\*.a.example https://\*.b.example",
+            ),
+            ("camera=*", "camera=*"),
+        ):
+            row = Row("a", "H6", "pass", "GET /", sent, "present")
+            with self.subTest(sent=sent):
+                self.assertIn(f"| GET / | {shown} | present |", render_markdown([row], "x", "now"))
+
+    def test_a_name_the_terminal_cannot_show_is_escaped_there_only(self) -> None:
+        name = "\u05d0\u05ea\u05e8"
+        self.config({"name": name, "repo_dir": "."})
+        done = run_tool(self.folder, "run", "surfaces.json", PYTHONIOENCODING="ascii")
+        self.assertEqual((done.returncode, done.stderr), (2, ""))
+        self.assertTrue(done.stdout.startswith(r"error G1  \u05d0\u05ea\u05e8  "), done.stdout)
+        self.assertIn(f"| {name} | G1 | error |", self.report_text())
 
 
 class TestAudit(unittest.TestCase):

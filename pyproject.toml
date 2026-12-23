@@ -40,8 +40,6 @@ select = [
     "RUF", "SIM", "UP", "W",
 ]
 ignore = [
-    "D105",    # what __enter__ or __exit__ does is in the class docstring
-    "D107",    # and so is what the constructor takes
     "N818",    # Unreachable is public, and reads better than UnreachableError
     "PLR2004", # an HTTP status reads better as 404 than as a named constant
 ]

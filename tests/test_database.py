@@ -12,6 +12,7 @@ from helpers import make_jwt, surface
 
 from surface_audit import Row
 from surface_audit.database import database_rows, key_headers
+from surface_audit.net import MAX_BODY
 
 ANON = make_jwt("anon")
 ROOT = "/rest/v1/"
@@ -117,6 +118,25 @@ class TestTables(DatabaseCase):
                 ("T2", "warn", "profiles: answered 404, neither rows nor a refusal"),
             ],
         )
+
+    def test_a_row_is_a_row_whatever_its_size_or_the_status(self) -> None:
+        photo = b'[{"id": 1, "photo": "' + b"x" * MAX_BODY + b'"}]'
+        rows = self.ask(
+            {
+                ROOT: openapi("albums", "orders"),
+                table("albums"): (200, JSON, photo),
+                table("orders"): (206, JSON, b'[{"id": 1}]'),
+            }
+        )
+        self.assertEqual(
+            [(row.result, row.answer) for row in rows[1:]],
+            [("fail", "200, 1 row"), ("fail", "206, 1 row")],
+        )
+
+    def test_any_name_the_service_gives_can_be_asked(self) -> None:
+        rows = self.ask({ROOT: (200, JSON, b'{"paths": {"/a b\\ud800": {}}}')})
+        self.assertEqual(rows[1].answer, "404")
+        self.assertEqual(self.server.requests[1].path, table("a%20b%ED%A0%80"))
 
     def test_a_table_that_does_not_answer_is_an_error(self) -> None:
         def broken(handler: Handler) -> None:
