@@ -331,14 +331,14 @@ def is_web_url(url: str) -> bool:
 
 
 def web_address(text: str) -> str:
-    """Return an address as it is sent: trimmed, with spaces and accents escaped as browsers do.
+    """Return an address as a browser sends it: trimmed, escaped and without its #fragment.
 
     Raises ValueError for one that cannot be asked; its message goes on from "the address".
     """
     text = text.strip()
     if not text.isprintable():
         raise ValueError("holds a line break or another character that does not print")
-    url = quote(text, safe=string.punctuation)
+    url = quote(text, safe=string.punctuation).partition("#")[0]
     if not is_web_url(url):
         raise ValueError("is not an http or https URL")
     if not _HOST.fullmatch(unquote(urlsplit(url).netloc)):

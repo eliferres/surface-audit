@@ -140,6 +140,11 @@ class TestAddresses(unittest.TestCase):
                 with self.subTest(typed=typed):
                     self.assertEqual(fetch("GET", f" {server.url(typed)}").url, sent)
 
+    def test_an_address_is_shown_as_it_is_sent_so_without_its_fragment(self) -> None:
+        with FakeServer({"/a?b": (200, {}, b"")}) as server:
+            answer = fetch("GET", server.url("/a?b#/c#d"))
+        self.assertEqual((answer.url, server.requests[0].path), (server.url("/a?b"), "/a?b"))
+
     def test_an_address_with_a_character_no_one_sees_is_refused(self) -> None:
         for hidden in ("\n", "\t", "\u00a0", "\u200b", "\ud800"):
             with (

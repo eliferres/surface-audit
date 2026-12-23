@@ -102,7 +102,7 @@ The config is one JSON object with a `surfaces` list. Relative folders are read 
 
 An unknown field is an error, so a typo such as `public_table` stops the run instead of failing a table you meant to allow.
 
-An address is trimmed, spaces and accents in it are escaped, and every row shows the address that was sent. A host name with accents goes in its `xn--` form.
+An address is trimmed, spaces and accents in it are escaped, a `#` and what follows it are dropped, and every row shows the address that was sent. A host name with accents goes in its `xn--` form.
 
 ## Usage
 
